@@ -1,0 +1,5 @@
+[
+  { "id": "free", "name": "Free", "price": "Free", "dailyTokens": 100000, "requestsPerMinute": 10, "concurrency": 2, "context": 32768 },
+  { "id": "pro", "name": "Contributor", "price": "Free", "dailyTokens": 2000000, "requestsPerMinute": 60, "concurrency": 6, "context": 131072 },
+  { "id": "team", "name": "Community team", "price": "Free", "dailyTokens": 10000000, "requestsPerMinute": 120, "concurrency": 12, "context": 262144 }
+]

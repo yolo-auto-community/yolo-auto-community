@@ -1,0 +1,31 @@
+{
+  "name": "yolo-auto-community",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted community inference router, GPU connector, and community chat.",
+  "license": "MIT-0",
+  "engines": {
+    "node": ">=24.12.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.ts",
+    "dev": "node src/server.ts --local-admin",
+    "example": "node examples/laptop/run.mjs",
+    "bundle:example": "node examples/laptop/bundle.mjs",
+    "sign:release": "node scripts/sign-release.mjs",
+    "account": "node --env-file-if-exists=.env src/account.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "cf:typecheck": "npm run typecheck",
+    "cf:test": "npm test"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "@types/ws": "8.18.2",
+    "typescript": "6.0.3"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
+}

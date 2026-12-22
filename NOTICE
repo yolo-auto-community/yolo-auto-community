@@ -1,0 +1,13 @@
+Original source code in this repository is released under the MIT No Attribution
+(MIT-0) license in LICENSE. No attribution is required for original code, and it is
+provided strictly "AS IS" with no warranty and zero liability.
+
+Third-party components retain their respective upstream licenses:
+- Lucide icons (ISC License) and Feather-derived icons (MIT License) embedded in
+  public/index.html. Retain those upstream notices if redistributing the icons.
+- The ws npm dependency (MIT License).
+- gateway/patches/sglang-capacity-weighted-cache-aware.patch is derived from
+  Apache-2.0 licensed SGLang source and adds hardware-capacity weighting to
+  cache-aware worker selection.
+- Model weights, remote GPU container images, and external services are subject to
+  their own licenses and terms and are not part of this repository.

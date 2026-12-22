@@ -1,0 +1,274 @@
+diff --git a/sgl-model-gateway/src/core/worker.rs b/sgl-model-gateway/src/core/worker.rs
+--- a/sgl-model-gateway/src/core/worker.rs
++++ b/sgl-model-gateway/src/core/worker.rs
+@@ -29,6 +29,9 @@ pub const DEFAULT_WORKER_PRIORITY: u32 = 50;
+ /// Default worker cost factor (baseline cost)
+ pub const DEFAULT_WORKER_COST: f32 = 1.0;
+ 
++/// Default worker capacity weight for load normalization.
++pub const DEFAULT_WORKER_CAPACITY_WEIGHT: f32 = 1.0;
++
+ /// Default HTTP client timeout for worker requests (in seconds)
+ pub const DEFAULT_WORKER_HTTP_TIMEOUT_SECS: u64 = 30;
+ 
+@@ -273,6 +276,19 @@ pub trait Worker: Send + Sync + fmt::Debug {
+             .unwrap_or(DEFAULT_WORKER_COST)
+     }
+ 
++    /// Get the relative request capacity of this worker.
++    ///
++    /// Invalid, non-finite, and non-positive values fall back to 1.0 so a
++    /// registration error cannot remove a healthy worker from routing.
++    fn capacity_weight(&self) -> f32 {
++        self.metadata()
++            .labels
++            .get("capacity_weight")
++            .and_then(|value| value.parse::<f32>().ok())
++            .filter(|weight| weight.is_finite() && *weight > 0.0)
++            .unwrap_or(DEFAULT_WORKER_CAPACITY_WEIGHT)
++    }
++
+     /// Get tokenizer path for a specific model.
+     fn tokenizer_path(&self, model_id: &str) -> Option<&str> {
+         self.metadata()
+@@ -1271,7 +1287,7 @@ mod tests {
+     use super::*;
+     use crate::core::{
+         circuit_breaker::{CircuitBreakerConfig, CircuitState},
+-        DPAwareWorkerBuilder,
++        BasicWorkerBuilder, DPAwareWorkerBuilder,
+     };
+ 
+     #[test]
+@@ -1382,6 +1398,24 @@ mod tests {
+         assert_eq!(worker.metadata().labels, labels);
+     }
+ 
++    #[test]
++    fn test_worker_capacity_weight() {
++        let worker = BasicWorkerBuilder::new("http://weighted:8080")
++            .label("capacity_weight", "4.5")
++            .build();
++        assert_eq!(worker.capacity_weight(), 4.5);
++    }
++
++    #[test]
++    fn test_worker_capacity_weight_rejects_invalid_values() {
++        for value in ["0", "-1", "NaN", "inf", "invalid"] {
++            let worker = BasicWorkerBuilder::new("http://invalid:8080")
++                .label("capacity_weight", value)
++                .build();
++            assert_eq!(worker.capacity_weight(), DEFAULT_WORKER_CAPACITY_WEIGHT);
++        }
++    }
++
+     #[test]
+     fn test_worker_with_health_config() {
+         let custom_config = HealthConfig {
+diff --git a/sgl-model-gateway/src/policies/cache_aware.rs b/sgl-model-gateway/src/policies/cache_aware.rs
+--- a/sgl-model-gateway/src/policies/cache_aware.rs
++++ b/sgl-model-gateway/src/policies/cache_aware.rs
+@@ -31,11 +31,11 @@
+     d. Background maintenance:
+     Periodically evict least recently used leaf nodes to prevent memory overflow
+ 
+-    2. Load Balancing (Shortest Queue)
++    2. Load Balancing (Capacity-Weighted Shortest Queue)
+     -------------------------------------------
+-    This strategy tracks pending request counts per worker and routes new requests
+-    to the least busy worker when the system is detected to be imbalanced.
+-
++    This strategy normalizes pending request counts by each worker's
++    `capacity_weight` label. New work is routed by prospective normalized load,
++    `(active requests + 1) / capacity weight`.
+     Configuration Parameters:
+     ------------------------
+     1. cache_threshold: (float, 0.0 to 1.0)
+@@ -43,13 +43,14 @@
+     Below this threshold, routes to worker with most available cache space.
+ 
+     2. balance_abs_threshold: (integer)
+-    Absolute difference threshold for load imbalance detection.
+-    System is potentially imbalanced if (max_load - min_load) > abs_threshold
++    Absolute difference threshold for normalized load imbalance detection.
++    System is potentially imbalanced if (max_normalized_load - min_normalized_load)
++    is greater than abs_threshold.
+ 
+     3. balance_rel_threshold: (float)
+-    Relative ratio threshold for load imbalance detection.
+-    System is potentially imbalanced if max_load > min_load * rel_threshold
+-    Used in conjunction with abs_threshold to determine final imbalance state.
++    Relative ratio threshold for normalized load imbalance detection.
++    System is potentially imbalanced if max_normalized_load is greater than
++    min_normalized_load * rel_threshold.
+ 
+     4. eviction_interval_secs: (integer)
+     Interval between LRU eviction cycles for the approximate trees.
+@@ -284,30 +285,70 @@ impl CacheAwarePolicy {
+         }
+     }
+ 
+-    fn select_worker_min_load(
++    fn normalized_load(worker: &dyn Worker) -> f32 {
++        worker.load() as f32 / worker.capacity_weight()
++    }
++
++    fn prospective_normalized_load(worker: &dyn Worker) -> f32 {
++        worker.load().saturating_add(1) as f32 / worker.capacity_weight()
++    }
++
++    fn select_worker_min_capacity_load(
++        workers: &[Arc<dyn Worker>],
++        healthy_indices: &[usize],
++    ) -> Option<usize> {
++        healthy_indices
++            .iter()
++            .min_by(|&&left, &&right| {
++                Self::prospective_normalized_load(workers[left].as_ref())
++                    .total_cmp(&Self::prospective_normalized_load(workers[right].as_ref()))
++            })
++            .copied()
++    }
++
++    fn normalized_load_range(
++        workers: &[Arc<dyn Worker>],
++        healthy_indices: &[usize],
++    ) -> Option<(f32, f32)> {
++        healthy_indices.iter().fold(None, |range, &idx| {
++            let load = Self::normalized_load(workers[idx].as_ref());
++            Some(match range {
++                None => (load, load),
++                Some((min, max)) => (min.min(load), max.max(load)),
++            })
++        })
++    }
++
++    fn select_worker_weighted_load(
+         &self,
+         workers: &[Arc<dyn Worker>],
+         request_text: &Option<&str>,
+         healthy_indices: &[usize],
+         model_id: &str,
+-        max_load: usize,
+-        min_load: usize,
++        max_load: f32,
++        min_load: f32,
+     ) -> Option<usize> {
+         // Log load balancing trigger (only compute worker loads if debug enabled)
+         if tracing::enabled!(tracing::Level::DEBUG) {
+-            let worker_loads: Vec<(&str, usize)> =
+-                workers.iter().map(|w| (w.url(), w.load())).collect();
++            let worker_loads: Vec<(&str, usize, f32, f32)> = workers
++                .iter()
++                .map(|worker| {
++                    (
++                        worker.url(),
++                        worker.load(),
++                        worker.capacity_weight(),
++                        Self::normalized_load(worker.as_ref()),
++                    )
++                })
++                .collect();
+             debug!(
+-                "Load balancing triggered | max: {} | min: {} | workers: {:?}",
++                "Capacity-weighted load balancing triggered | max normalized: {} | min normalized: {} | workers: {:?}",
+                 max_load, min_load, worker_loads
+             );
+         }
+ 
+-        // Use shortest queue when imbalanced
+-        let min_load_idx = healthy_indices
+-            .iter()
+-            .min_by_key(|&&idx| workers[idx].load())
+-            .copied()?;
++        // Use capacity-weighted shortest queue when imbalanced.
++        let min_load_idx = Self::select_worker_min_capacity_load(workers, healthy_indices)?;
+ 
+         // Even in imbalanced mode, update the tree to maintain cache state
+         if let Some(text) = request_text {
+@@ -360,19 +401,15 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
+         // All workers should be from the same model
+         let model_id = normalize_model_key(workers[healthy_indices[0]].model_id());
+ 
+-        // Get current load statistics - compute min/max in single pass without allocation
+-        let (min_load, max_load) = workers.iter().fold((usize::MAX, 0usize), |(min, max), w| {
+-            let load = w.load();
+-            (min.min(load), max.max(load))
+-        });
+-        let min_load = if min_load == usize::MAX { 0 } else { min_load };
++        // Compare only healthy workers using current normalized load.
++        let (min_load, max_load) = Self::normalized_load_range(workers, &healthy_indices)?;
+ 
+-        // Check if load is imbalanced
+-        let is_imbalanced = max_load.saturating_sub(min_load) > self.config.balance_abs_threshold
+-            && (max_load as f32) > (min_load as f32 * self.config.balance_rel_threshold);
++        // Check if normalized load is imbalanced.
++        let is_imbalanced = (max_load - min_load) > self.config.balance_abs_threshold as f32
++            && max_load > min_load * self.config.balance_rel_threshold;
+ 
+         if is_imbalanced {
+-            return self.select_worker_min_load(
++            return self.select_worker_weighted_load(
+                 workers,
+                 &request_text,
+                 &healthy_indices,
+@@ -408,11 +445,8 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
+                     .position(|w| w.url() == tenant_url)
+                     .filter(|&idx| workers[idx].is_healthy())
+             } else {
+-                // Low cache match: use worker with minimum load
+-                healthy_indices
+-                    .iter()
+-                    .min_by_key(|&&idx| workers[idx].load())
+-                    .copied()
++                // Low cache match: use capacity-weighted shortest queue.
++                Self::select_worker_min_capacity_load(workers, &healthy_indices)
+             };
+ 
+             if let Some(idx) = selected_idx {
+@@ -607,6 +641,45 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_cache_aware_distributes_by_capacity_weight() {
++        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
++            cache_threshold: 0.5,
++            balance_abs_threshold: 0,
++            balance_rel_threshold: 1.0,
++            eviction_interval_secs: 0,
++            max_tree_size: 10000,
++        });
++        let workers: Vec<Arc<dyn Worker>> = vec![
++            Arc::new(BasicWorkerBuilder::new("http://worker-a:8000").build()),
++            Arc::new(BasicWorkerBuilder::new("http://worker-b:8000").build()),
++            Arc::new(BasicWorkerBuilder::new("http://worker-c:8000").build()),
++            Arc::new(
++                BasicWorkerBuilder::new("http://worker-d:8000")
++                    .label("capacity_weight", "4.5")
++                    .build(),
++            ),
++        ];
++        policy.init_workers(&workers);
++
++        let mut assignments = [0; 4];
++        for _ in 0..75 {
++            let idx = policy
++                .select_worker(
++                    &workers,
++                    &SelectWorkerInfo {
++                        request_text: None,
++                        ..Default::default()
++                    },
++                )
++                .unwrap();
++            assignments[idx] += 1;
++            workers[idx].increment_load();
++        }
++
++        assert_eq!(assignments, [10, 10, 10, 45]);
++    }
++
+     #[test]
+     fn test_cache_aware_worker_removal() {
+         let config = CacheAwareConfig {

@@ -1,0 +1,13 @@
+{$PUBLIC_URL} {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	@private path /metrics* /workers* /liveness /readiness /engine_metrics
+	handle @private {
+		respond 404
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
+}

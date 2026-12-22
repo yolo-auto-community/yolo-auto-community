@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: yolo-app
+    static_configs:
+      - targets: ['127.0.0.1:8080']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'yolo_requests_total|yolo_tokens_total|yolo_active_requests'
+        action: keep
+      - regex: '__name__|job|instance|status|kind'
+        action: labelkeep

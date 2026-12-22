@@ -1,0 +1,41 @@
+# Build from the gateway directory with Podman. Keep the Python ABI of the runtime image.
+# Rust 1.95.0 slim-bookworm and Ubuntu 24.04.
+FROM docker.io/library/rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS rust
+FROM docker.io/library/ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS builder
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup \
+    PATH=/opt/venv/bin:/usr/local/cargo/bin:$PATH VIRTUAL_ENV=/opt/venv
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates git \
+       libprotobuf-dev libssl-dev pkg-config protobuf-compiler python3.12-dev python3.12-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3.12 -m venv /opt/venv \
+    && pip install --no-cache-dir maturin==1.8.3
+WORKDIR /src
+ENV SGLANG_COMMIT=3f44268fe57ebd70ef52963ea9fb7621e99f185c
+RUN git init . \
+    && git fetch --depth 1 https://github.com/sgl-project/sglang.git "$SGLANG_COMMIT" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "$SGLANG_COMMIT"
+COPY patches/sglang-capacity-weighted-cache-aware.patch /tmp/gateway.patch
+RUN git apply /tmp/gateway.patch
+WORKDIR /src/sgl-model-gateway
+RUN cargo test --lib capacity_weight
+WORKDIR /src/sgl-model-gateway/bindings/python
+RUN maturin build --release --features vendored-openssl --out /dist
+
+FROM docker.io/lmsysorg/sgl-model-gateway@sha256:eed313000d3f17e5c029a529f48c266628178bae41477ea582802c1cee3db622 AS runtime
+# The IGW router loads Harmony at startup even when serving only HTTP workers.
+ENV TIKTOKEN_ENCODINGS_BASE=/opt/encodings
+ADD --chmod=0644 https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken /opt/encodings/
+RUN echo '446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d  /opt/encodings/o200k_base.tiktoken' | sha256sum -c -
+COPY start.py /opt/start.py
+HEALTHCHECK NONE
+ENTRYPOINT ["/opt/venv/bin/python3", "-B", "/opt/start.py"]
+
+FROM runtime
+COPY --from=builder /dist/*.whl /tmp/
+RUN /opt/venv/bin/python3 -m pip install --force-reinstall --no-deps /tmp/*.whl \
+    && rm -f /tmp/*.whl

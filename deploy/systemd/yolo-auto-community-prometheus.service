@@ -1,0 +1,22 @@
+[Unit]
+Description=Yolo Auto Community Prometheus
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Prometheus 3.17.0
+Type=simple
+ExecStart=/usr/bin/podman run --replace --rm --name yolo-prometheus --network host \
+    --cap-drop all --security-opt no-new-privileges \
+    --volume /opt/yolo-auto-community/deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z \
+    --volume yolo-prometheus-data:/prometheus:U \
+    docker.io/prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c \
+    --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus \
+    --web.listen-address=127.0.0.1:9090
+ExecStop=-/usr/bin/podman stop --time 30 yolo-prometheus
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

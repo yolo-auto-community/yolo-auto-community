@@ -1,0 +1,29 @@
+[Unit]
+Description=Yolo Auto Community SGLang gateway
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=180
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/yolo-auto-community
+RuntimeDirectory=yolo-gateway
+RuntimeDirectoryMode=0750
+# Only the unprivileged container can create the control socket. The application
+# can connect via its group, but cannot replace it or control Podman.
+ExecStartPre=/usr/bin/install -d -o 65534 -g yolo-auto-community -m 2750 /run/yolo-gateway
+ExecStart=/usr/bin/podman run --replace --rm --pull=never --name yolo-gateway \
+    --network host --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m \
+    --user 65534:65534 --cap-drop all --security-opt no-new-privileges \
+    --pids-limit 256 --volume /run/yolo-gateway:/run/yolo-gateway:rw,Z \
+    localhost/yolo-gateway:local
+ExecStop=-/usr/bin/podman stop --time 195 yolo-gateway
+ExecStopPost=-/usr/bin/podman rm --force --ignore yolo-gateway
+Restart=always
+RestartSec=5
+TimeoutStopSec=210
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

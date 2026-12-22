@@ -1,0 +1,32 @@
+[Unit]
+Description=Yolo Auto Community application
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=yolo-auto-community
+Group=yolo-auto-community
+WorkingDirectory=/opt/yolo-auto-community
+StateDirectory=yolo-auto-community
+StateDirectoryMode=0700
+EnvironmentFile=/etc/yolo-auto-community/app.env
+ExecStart=/usr/bin/node src/server.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Recommended: inject VAULT_MASTER_KEY via systemd credential or root-only EnvironmentFile:
+# LoadCredential=vault_master_key:/etc/yolo-auto-community/vault.key
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Yolo Auto Community Grafana
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Grafana 13.4.0
+Type=simple
+EnvironmentFile=/etc/yolo-auto-community/grafana.env
+ExecStartPre=/bin/sh -ec 'test -n "$${GF_SECURITY_ADMIN_PASSWORD}"'
+ExecStart=/usr/bin/podman run --replace --rm --name yolo-grafana --network host \
+    --cap-drop all --security-opt no-new-privileges \
+    --volume yolo-grafana-data:/var/lib/grafana:U \
+    --volume /opt/yolo-auto-community/deploy/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro,Z \
+    --volume /opt/yolo-auto-community/deploy/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro,Z \
+    --volume /opt/yolo-auto-community/deploy/grafana/dashboards:/etc/yolo-auto-community/dashboards:ro,Z \
+    --env GF_SERVER_HTTP_ADDR=127.0.0.1 --env GF_SERVER_HTTP_PORT=3000 \
+    --env GF_SECURITY_ADMIN_PASSWORD --env GF_USERS_ALLOW_SIGN_UP=false \
+    --env GF_AUTH_ANONYMOUS_ENABLED=false --env GF_ANALYTICS_REPORTING_ENABLED=false \
+    --env GF_ANALYTICS_CHECK_FOR_UPDATES=false --env GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false \
+    --env GF_PLUGINS_PREINSTALL_DISABLED=true \
+    docker.io/grafana/grafana@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
+ExecStop=-/usr/bin/podman stop --time 30 yolo-grafana
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
