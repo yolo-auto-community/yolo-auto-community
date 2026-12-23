@@ -1,12 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export type Plan = {
+export type QuotaOwnerKind = 'endpoint' | 'operator';
+export type QuotaProfile = {
   id: string;
+  ownerKind: QuotaOwnerKind;
+  targetId: string;
   name: string;
-  price: string;
+  visibility: 'private' | 'public';
   dailyTokens: number;
   requestsPerMinute: number;
   concurrency: number;
+  context: number;
+  createdAt: number;
+  memberCount?: number;
+};
+export type EffectiveQuota = {
+  id: string | null;
+  name: string;
+  visibility: 'private' | 'public' | 'owner';
+  dailyTokens: number | null;
+  requestsPerMinute: number | null;
+  concurrency: number | null;
   context: number;
 };
 export type GlobalLimits = {
@@ -31,7 +45,6 @@ export type User = {
   hasPassword: boolean;
   oauthProvider: string | null;
   enabled: boolean;
-  plan: string;
   mfaEnabled: boolean;
   verifiedPublisher: boolean;
   communityConsentAt: number | null;
@@ -50,8 +63,9 @@ export type Model = {
   upstream: string;
   profile: 'openai' | 'qwen' | 'deepseek';
   context: number;
-  plans: string[];
   enabled: boolean;
+  visibility?: 'public' | 'private';
+  quotas?: QuotaProfile[];
 };
 export type Endpoint = {
   id: string;
@@ -69,6 +83,7 @@ export type Endpoint = {
   suspendedReason: string;
   routingVersion: number;
   createdAt: number;
+  quotas?: QuotaProfile[];
 };
 export type WorkerLocalPolicy = {
   maxConcurrency: number;
@@ -100,7 +115,6 @@ export type Context = {
   db: DatabaseSync;
   origin: string;
   env: NodeJS.ProcessEnv;
-  plans: Plan[];
   providers: Map<string, Provider>;
   fetch: typeof fetch;
   globalLimits: GlobalLimits;

@@ -9,7 +9,7 @@ function defaultPublisherHandle(id: string, email: string): string {
 }
 
 export function getUser(ctx: Context, id: string): User | undefined {
-  const row = ctx.db.prepare(`SELECT u.id,u.email,u.admin,u.enabled,u.plan,u.verified_publisher,
+  const row = ctx.db.prepare(`SELECT u.id,u.email,u.admin,u.enabled,u.verified_publisher,
     u.community_consent_at,u.claimed_at,u.deleted_at,u.publisher_handle,
     COALESCE(m.enabled,0) AS mfa_enabled,
     EXISTS(SELECT 1 FROM passwords p WHERE p.user_id=u.id) AS has_password,
@@ -23,7 +23,7 @@ export function getUser(ctx: Context, id: string): User | undefined {
     id, email, ...(handle && { handle }), publisherHandle,
     hasPassword: !!row.has_password,
     oauthProvider: row.oauth_provider == null ? null : String(row.oauth_provider),
-    admin: !!row.admin, enabled: !!row.enabled, plan: String(row.plan),
+    admin: !!row.admin, enabled: !!row.enabled,
     mfaEnabled: !!row.mfa_enabled, verifiedPublisher: !!row.verified_publisher,
     communityConsentAt: row.community_consent_at == null ? null : Number(row.community_consent_at),
     claimed: row.claimed_at != null,
@@ -49,7 +49,7 @@ export function createUser(ctx: Context, address: string, admin = false, claimed
   return {
     id, email, ...(handle && { handle }), publisherHandle,
     hasPassword: false, oauthProvider: null,
-    admin, enabled: true, plan: 'free', mfaEnabled: false,
+    admin, enabled: true, mfaEnabled: false,
     verifiedPublisher: false, communityConsentAt: null, claimed,
   };
 }

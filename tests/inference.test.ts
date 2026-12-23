@@ -6,7 +6,7 @@ import { HttpError } from '../src/http.ts';
 import { infer } from '../src/inference.ts';
 import type { Model, Usage } from '../src/types.ts';
 
-const model: Model = { id: 'public', provider: 'local', upstream: 'private-route', profile: 'qwen', context: 4096, plans: ['free'], enabled: true };
+const model: Model = { id: 'public', provider: 'local', upstream: 'private-route', profile: 'qwen', context: 4096, enabled: true };
 const prompt = { model: model.id, messages: [{ role: 'user', content: 'Hello' }] };
 const usage = { prompt_tokens: 22, prompt_tokens_details: { cached_tokens: 13 }, completion_tokens: 7, total_tokens: 29 };
 const actual = { inputTokens: 9, cacheHitTokens: 13, outputTokens: 7, totalTokens: 29 };

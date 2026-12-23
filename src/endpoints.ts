@@ -5,9 +5,13 @@ import { endpointSocialStats } from './community.ts';
 import { transaction } from './db.ts';
 import { assertNotReadOnly, getEmergencyControls } from './emergency.ts';
 import { HttpError, json, readJson } from './http.ts';
-import { models } from './models.ts';
+import { accessibleModels } from './models.ts';
+import {
+  createInitialQuota, DEFAULT_QUOTA, deleteTargetQuotas, handleQuotaRoutes,
+  listQuotaProfiles, resolveEffectiveQuota, syncEndpointVisibility,
+} from './quotas.ts';
 import { disconnectEndpoint, drainWorker, relayStats } from './relay.ts';
-import type { Context, Endpoint, Model, User } from './types.ts';
+import type { Context, EffectiveQuota, Endpoint, Model, User } from './types.ts';
 
 const reportReasons = new Set(['impersonation', 'malicious_output', 'privacy_violation', 'spam', 'other']);
 
@@ -113,17 +117,24 @@ function missing(): never {
 export function owned(ctx: Context, user: User, id: string) {
   const row = ctx.db.prepare(select + ' WHERE e.id=? AND e.owner_id=?').get(id, user.id);
   if (!row) missing();
-  return endpoint(row);
+  const ep = endpoint(row);
+  return { ...ep, quotas: listQuotaProfiles(ctx.db, 'endpoint', ep.id) };
 }
 
-// Strict privacy: private endpoints are accessible ONLY to their owner and explicitly invited accounts.
+// Strict privacy: private endpoints are accessible ONLY to their owner and accounts granted a quota profile.
 // Administrators never receive implicit inference or discovery access to private endpoints.
-export function accessible(ctx: Context, user: User | null, model?: string, scope?: string | null) {
+export function accessibleWithQuota(
+  ctx: Context,
+  user: User | null,
+  model?: string,
+  scope?: string | null,
+): { endpoint: Endpoint; quota: EffectiveQuota }[] {
   const actor = user?.id ?? '';
   const params: (string | number)[] = [actor, actor];
   let sql = select + ` WHERE e.enabled=1 AND e.suspended=0 AND u.enabled=1 AND u.deleted_at IS NULL
-    AND (e.visibility='public' OR e.owner_id=? OR EXISTS
-      (SELECT 1 FROM endpoint_access a WHERE a.endpoint_id=e.id AND a.user_id=?))`;
+    AND (EXISTS (SELECT 1 FROM quota_profiles q WHERE q.owner_kind='endpoint' AND q.target_id=e.id AND q.visibility='public')
+      OR e.owner_id=?
+      OR EXISTS (SELECT 1 FROM quota_grants g WHERE g.owner_kind='endpoint' AND g.target_id=e.id AND g.user_id=?))`;
   if (model !== undefined) {
     sql += ' AND e.model=?';
     params.push(model);
@@ -132,23 +143,35 @@ export function accessible(ctx: Context, user: User | null, model?: string, scop
     sql += ' AND e.id=?';
     params.push(scope);
   }
-  return ctx.db.prepare(sql + ' ORDER BY e.model').all(...params).map(endpoint);
+  const out: { endpoint: Endpoint; quota: EffectiveQuota }[] = [];
+  for (const row of ctx.db.prepare(sql + ' ORDER BY e.model').all(...params)) {
+    const ep = endpoint(row);
+    const quota = resolveEffectiveQuota(ctx.db, 'endpoint', ep.id, ep.context, user, !!user && ep.ownerId === user.id);
+    if (!quota) continue;
+    out.push({ endpoint: ep, quota });
+  }
+  return out;
+}
+
+export function accessible(ctx: Context, user: User | null, model?: string, scope?: string | null): Endpoint[] {
+  return accessibleWithQuota(ctx, user, model, scope).map(entry => entry.endpoint);
 }
 
 export function catalog(ctx: Context, user: User | null) {
   const emergency = getEmergencyControls(ctx);
   const social = endpointSocialStats(ctx, user);
-  const entries = accessible(ctx, user).map(item => {
+  const entries = accessibleWithQuota(ctx, user).map(({ endpoint: item, quota }) => {
     const stats = emergency.communityPaused || emergency.inferencePaused
       ? { online: 0, active: 0, available: 0 }
       : relayStats(ctx, item.id);
     const feedback = social.get(item.id) ?? { likes: 0, dislikes: 0, commentCount: 0, myVote: 0 as const };
     return {
-      id: item.id, model: item.model, context: item.context, profile: item.profile,
+      id: item.id, model: item.model, context: quota.context, modelContext: item.context, profile: item.profile,
       visibility: item.visibility, source: 'community' as const, trustTier: 'community' as const,
       publisher: item.owner ?? 'Community member', ownerId: item.ownerId,
       verifiedPublisher: !!item.verifiedPublisher, modelRevision: item.revision,
       routingVersion: item.routingVersion,
+      quota,
       privacyNotice: 'Third-party community host receives your prompts, images, code and tool definitions.',
       paused: emergency.communityPaused || emergency.inferencePaused,
       ...feedback,
@@ -156,11 +179,12 @@ export function catalog(ctx: Context, user: User | null) {
     };
   });
   return [
-    ...models(ctx, user?.plan ?? 'free').map(item => ({
-      id: null, model: item.id, context: item.context, profile: item.profile,
-      visibility: 'public' as const, source: 'operator' as const, trustTier: 'operator' as const,
+    ...accessibleModels(ctx, user).map(({ model: item, quota }) => ({
+      id: null, model: item.id, context: quota.context, modelContext: item.context, profile: item.profile,
+      visibility: item.visibility ?? ('public' as const), source: 'operator' as const, trustTier: 'operator' as const,
       publisher: 'Site operator', ownerId: null, verifiedPublisher: true,
       modelRevision: null, routingVersion: 1,
+      quota,
       privacyNotice: 'Processed on site operator infrastructure.',
       paused: emergency.inferencePaused,
     })),
@@ -185,29 +209,44 @@ function validRevision(value: unknown): string | null {
   return value.trim();
 }
 
-function options(input: Record<string, unknown>) {
+function options(input: Record<string, unknown>): {
+  profile: Model['profile'];
+  context: number;
+  visibility: Endpoint['visibility'];
+  enabled: boolean;
+} {
   const { profile, context, enabled, visibility } = input;
   if (profile !== 'openai' && profile !== 'qwen' && profile !== 'deepseek') invalid();
   if (typeof context !== 'number' || !Number.isInteger(context) || context < 128 || context > 16_777_216) invalid();
-  if (typeof enabled !== 'boolean' || (visibility !== 'public' && visibility !== 'private')) invalid();
+  if (typeof enabled !== 'boolean') invalid();
+  if (visibility !== 'public' && visibility !== 'private') invalid();
   return { profile, context, visibility, enabled };
 }
 
 export async function endpointRoute(ctx: Context, user: User, request: Request, ip = '') {
   const { db } = ctx;
   const { pathname } = new URL(request.url);
-  const match = /^\/api\/fleet\/endpoints(?:\/([^/]+)(?:\/(drain|access)(?:\/([^/]+))?)?)?$/.exec(pathname);
+  const match = /^\/api\/fleet\/endpoints(?:\/([^/]+)(?:\/(drain|access|quotas)(?:\/([^/]+))?)?)?$/.exec(pathname);
   if (!match) missing();
-  const [, id, sub, memberId] = match;
+  const [, id, sub, itemId] = match;
   const { method } = request;
-  const body = method === 'PATCH' || method === 'POST' ? await readJson(request) : {};
   if (method !== 'GET') assertNotReadOnly(ctx, user.admin);
+
   if (!id && method === 'GET') {
     const rows = db.prepare(select + ' WHERE e.owner_id=? ORDER BY e.created_at DESC').all(user.id);
-    return json({ endpoints: rows.map(endpoint) });
+    return json({
+      endpoints: rows.map(row => {
+        const ep = endpoint(row);
+        return { ...ep, quotas: listQuotaProfiles(db, 'endpoint', ep.id) };
+      }),
+    });
   }
   if (!id && method === 'POST') {
-    const allowedFields = new Set(['model', 'upstream', 'revision', 'profile', 'context', 'visibility', 'enabled']);
+    const body = await readJson(request);
+    const allowedFields = new Set([
+      'model', 'upstream', 'revision', 'profile', 'context', 'visibility', 'enabled',
+      'quotaName', 'dailyTokens', 'requestsPerMinute', 'concurrency', 'quotaContext',
+    ]);
     if (Object.keys(body).some(k => !allowedFields.has(k))) invalid();
     const { model, upstream } = body;
     if (!validName(model) || !validName(upstream)) invalid();
@@ -227,54 +266,31 @@ export async function endpointRoute(ctx: Context, user: User, request: Request, 
         VALUES(?,?,?,?,?,?,?,?,?,?)`).run(created, user.id, model, upstream, revision, profile, context, visibility, +enabled, now);
       db.prepare(`INSERT INTO model_registry(model,kind,endpoint_id,owner_id,upstream,created_at,retired_at)
         VALUES(?,'community',?,?,?,?,NULL)`).run(model, created, user.id, upstream, now);
+      createInitialQuota(db, 'endpoint', created, {
+        name: typeof body.quotaName === 'string' && body.quotaName.trim() ? body.quotaName.trim() : DEFAULT_QUOTA.name,
+        visibility,
+        dailyTokens: typeof body.dailyTokens === 'number' ? body.dailyTokens : DEFAULT_QUOTA.dailyTokens,
+        requestsPerMinute: typeof body.requestsPerMinute === 'number' ? body.requestsPerMinute : DEFAULT_QUOTA.requestsPerMinute,
+        concurrency: typeof body.concurrency === 'number' ? body.concurrency : DEFAULT_QUOTA.concurrency,
+        context: typeof body.quotaContext === 'number' ? body.quotaContext : context,
+      });
       recordAudit(ctx, user.id, 'Endpoint created', model, { visibility, upstream, revision: revision ?? '' }, ip);
     });
     return json({ endpoint: owned(ctx, user, created) }, 201);
   }
   if (!id) missing();
   const current = owned(ctx, user, id);
-  if (sub === 'access') {
-    if (!memberId && method === 'GET') {
-      const members = db.prepare(`SELECT u.id, u.email, u.publisher_handle AS publisherHandle
-        FROM users u JOIN endpoint_access a ON u.id=a.user_id
-        WHERE a.endpoint_id=? AND u.deleted_at IS NULL ORDER BY u.publisher_handle, u.id`).all(id);
-      return json({
-        members: members.map(({ id: uid, email, publisherHandle }) => {
-          const display = ownerDisplay(String(email), publisherHandle == null ? null : String(publisherHandle));
-          return { id: uid, handle: display, email: display };
-        }),
-      });
-    }
-    if (!memberId && method === 'POST') {
-      if (typeof body.account !== 'string' || !body.account.trim() || Object.keys(body).length !== 1) invalid();
-      const input = body.account.trim().toLowerCase();
-      // Never allow raw email lookup here (prevents email-existence enumeration).
-      // Accept only public @handle or exact account UUID.
-      let target: Record<string, unknown> | undefined;
-      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(input)) {
-        target = db.prepare('SELECT id FROM users WHERE enabled=1 AND deleted_at IS NULL AND id=?').get(input);
-      } else if (/^@?[a-z0-9][a-z0-9_-]{2,31}$/.test(input)) {
-        const clean = input.replace(/^@/, '');
-        target = db.prepare(`SELECT id FROM users WHERE enabled=1 AND deleted_at IS NULL
-          AND (lower(publisher_handle)=? OR email=?)`).get(clean, clean + '@accounts.invalid');
-      } else {
-        throw new HttpError(400, 'invalid_account', 'Share private endpoints using a public @handle or account ID, not an email address.');
-      }
-      if (!target) throw new HttpError(404, 'unknown_account', 'Account not found.');
-      const targetId = String(target.id);
-      if (targetId === current.ownerId) throw new HttpError(409, 'owner_access', 'The owner already has access.');
-      db.prepare('INSERT OR IGNORE INTO endpoint_access VALUES(?,?)').run(id, targetId);
-      recordAudit(ctx, user.id, 'Endpoint shared', current.model + ': ' + targetId, undefined, ip);
-      return json({ ok: true });
-    }
-    if (memberId && method === 'DELETE') {
-      if (!db.prepare('DELETE FROM endpoint_access WHERE endpoint_id=? AND user_id=?').run(id, memberId).changes) missing();
-      recordAudit(ctx, user.id, 'Endpoint access revoked', current.model + ': ' + memberId, undefined, ip);
-      return json({ ok: true });
-    }
-    missing();
+
+  if (sub === 'quotas' || sub === 'access') {
+    return handleQuotaRoutes(
+      ctx, user, 'endpoint', id, current.model, current.context, current.ownerId,
+      sub, itemId, request, ip, ownerDisplay,
+      () => { db.prepare('UPDATE endpoints SET routing_version=routing_version+1 WHERE id=?').run(id); },
+    );
   }
-  if (sub === 'drain' && !memberId && method === 'PATCH') {
+
+  const body = method === 'PATCH' || method === 'POST' ? await readJson(request) : {};
+  if (sub === 'drain' && !itemId && method === 'PATCH') {
     const { draining } = body;
     if (typeof draining !== 'boolean' || Object.keys(body).length !== 1) invalid();
     const targets = db.prepare('SELECT id FROM workers WHERE endpoint_id=? AND draining<>?').all(id, +draining);
@@ -289,9 +305,22 @@ export async function endpointRoute(ctx: Context, user: User, request: Request, 
     const fields = Object.keys(body);
     if (!fields.length || fields.some(field => !['profile', 'context', 'visibility', 'enabled'].includes(field))) invalid();
     const { profile, context, visibility, enabled } = options({ ...current, ...body });
-    db.prepare('UPDATE endpoints SET profile=?, context=?, visibility=?, enabled=?, routing_version=routing_version+1 WHERE id=?')
-      .run(profile, context, visibility, +enabled, id);
-    recordAudit(ctx, user.id, 'Endpoint updated', current.model, { visibility, enabled }, ip);
+    transaction(db, () => {
+      if (body.visibility === 'private') {
+        db.prepare("UPDATE quota_profiles SET visibility='private' WHERE owner_kind='endpoint' AND target_id=?").run(id);
+      } else if (body.visibility === 'public') {
+        const hasPub = db.prepare("SELECT 1 FROM quota_profiles WHERE owner_kind='endpoint' AND target_id=? AND visibility='public' LIMIT 1").get(id);
+        if (!hasPub) {
+          db.prepare(`UPDATE quota_profiles SET visibility='public' WHERE id=(
+            SELECT id FROM quota_profiles WHERE owner_kind='endpoint' AND target_id=? ORDER BY created_at ASC LIMIT 1
+          )`).run(id);
+        }
+      }
+      const nextVis = body.visibility !== undefined ? syncEndpointVisibility(db, id) : visibility;
+      db.prepare('UPDATE endpoints SET profile=?, context=?, visibility=?, enabled=?, routing_version=routing_version+1 WHERE id=?')
+        .run(profile, context, nextVis, +enabled, id);
+      recordAudit(ctx, user.id, 'Endpoint updated', current.model, { visibility: nextVis, enabled }, ip);
+    });
     return json({ endpoint: owned(ctx, user, id) });
   }
   if (method === 'DELETE') {
@@ -302,6 +331,7 @@ export async function endpointRoute(ctx: Context, user: User, request: Request, 
     transaction(db, () => {
       db.prepare('UPDATE api_keys SET revoked_at=? WHERE endpoint_id=? AND revoked_at IS NULL').run(now, id);
       db.prepare('UPDATE model_registry SET retired_at=? WHERE model=?').run(now, current.model);
+      deleteTargetQuotas(db, 'endpoint', id);
       db.prepare('DELETE FROM endpoints WHERE id=?').run(id);
       recordAudit(ctx, user.id, 'Endpoint deleted (model ID retired)', current.model, undefined, ip);
     });

@@ -200,7 +200,7 @@ test('global concurrency, global RPM, per-IP signup abuse throttling, and oauth-
   }));
   t.after(() => ctx.db.close());
   const route = createRouter(ctx);
-  setModel(ctx, { id: 'op/chat', upstream: 'engine', profile: 'openai', provider: 'local', context: 4096, enabled: true, plans: [] });
+  setModel(ctx, { id: 'op/chat', upstream: 'engine', profile: 'openai', provider: 'local', context: 4096, enabled: true });
 
   // Signup abuse limit per IP: 2 allowed, 3rd from same IP blocked with 429
   for (const h of ['userone', 'usertwo']) {

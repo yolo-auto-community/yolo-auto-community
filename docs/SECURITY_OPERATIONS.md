@@ -16,11 +16,18 @@ This runbook covers production hardening, backups, credential rotation, connecto
 
 1. **Inject `VAULT_MASTER_KEY` externally** (recommended over an adjacent `.key` file):
    - Generate a 32-byte random hex key offline: `openssl rand -hex 32`.
-   - Pass it via systemd `LoadCredential` or a root-only environment file (`0600`) stored outside `/var/lib/yolo-auto-community/`.
+   - On bare-metal systemd, pass it via `LoadCredential=vault_master_key:/etc/yolo-auto-community/vault.key` (chmod `0600`, `root:root`) or a root-only environment file stored outside `/var/lib/yolo-auto-community/`.
+   - On Docker Compose, `./setup.sh` stores `VAULT_MASTER_KEY` in a `0600` `.env` file outside the `app_data` SQLite volume. Back up `.env` separately from database backups.
 2. **SQLite Online Backups**:
-   - Never copy a live WAL-mode SQLite file directly. Use SQLite online backup:
+   - Never copy a live WAL-mode SQLite file directly. On bare-metal Linux, use SQLite online backup:
      ```sh
      sqlite3 /var/lib/yolo-auto-community/router.sqlite ".backup '/var/backups/yolo-auto-community/router-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"
+     ```
+   - On Docker Compose, snapshot inside the container via `scripts/backup.mjs` (uses SQLite `VACUUM INTO`), copy out, and remove the temp file:
+     ```sh
+     docker compose exec -T app node scripts/backup.mjs /var/lib/yolo-auto-community/backup.sqlite
+     docker compose cp app:/var/lib/yolo-auto-community/backup.sqlite "./router-$(date -u +%Y%m%dT%H%M%SZ).sqlite"
+     docker compose exec -T app rm -f /var/lib/yolo-auto-community/backup.sqlite
      ```
    - Store encrypted backups separately from the vault master key. Test restores on a staging VM regularly.
 
@@ -46,10 +53,15 @@ Publish `release-signing.pub` and tagged releases via your signed Git repository
 - **OAuth client secrets**: Rotate in Google/GitHub/Discord console, then update in **Admin > Sign-in** (requires MFA + step-up re-auth). Pending OAuth states are automatically invalidated.
 - **Operator SGLang gateway keys**: Update via **Admin > SGLang router > Gateway settings** during a maintenance window after draining workers.
 - **Worker & local agent tokens**: Owners rotate tokens individually in **Fleet** or **Local agent**; rotation immediately disconnects active sockets.
-- **Lost admin authenticator device (VM break-glass)**:
-  ```sh
-  sudo -u yolo-auto-community env $(cat /etc/yolo-auto-community/app.env | xargs) npm run account -- operator@example.org --reset-mfa
-  ```
+- **Lost admin authenticator device (break-glass)**:
+  - Bare-metal systemd:
+    ```sh
+    sudo -u yolo-auto-community env $(cat /etc/yolo-auto-community/app.env | xargs) node /opt/yolo-auto-community/src/account.ts <handle-or-email> --reset-mfa
+    ```
+  - Docker Compose:
+    ```sh
+    docker compose exec app node src/account.ts <handle-or-email> --reset-mfa
+    ```
   Sign in with the printed 15-minute code, then immediately enroll a new TOTP authenticator in **Account**.
 
 ## 5. Incident Response & Emergency Controls

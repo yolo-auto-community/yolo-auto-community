@@ -208,14 +208,18 @@ export async function playground(ui, site, initialKey, lifetime) {
       else state.replaceChildren(text('No accessible models.'), link('Directory', '/'), link('Host a model', '#fleet'));
       return;
     }
-    const plan = site.plans.find(p => p.id === site.user?.plan);
-    const context = access.value === 'token' || !plan ? selected.context : Math.min(selected.context, plan.context);
+    const context = selected.context;
     const info = selected.source === 'community' ? (selected.available ? tag('Online', 'ok')
       : selected.online ? tag('No free slots') : tag('Offline')) : tag(selected.source === 'operator' ? 'Operator' : 'Key verified', 'ok');
     const trust = selected.source === 'community'
       ? row(tag('Community host'), text('Host: ', selected.publisher || 'Community'),
         selected.verifiedPublisher && tag('Verified', 'ok'))
       : selected.source === 'operator' ? tag('Trusted operator', 'ok') : null;
+    const quotaTag = selected.quota
+      ? tag(selected.quota.dailyTokens == null
+        ? `${selected.quota.name} (unrestricted)`
+        : `${selected.quota.name}: ${num(selected.quota.dailyTokens)}/day, ${num(selected.quota.requestsPerMinute)} RPM`)
+      : null;
     const social = selected.source === 'community' && selected.id && voteControls && openEndpointDiscussion
       ? (() => {
           const votes = voteControls(ui, site, selected, `/api/community/endpoints/${encodeURIComponent(selected.id)}/vote`);
@@ -231,7 +235,7 @@ export async function playground(ui, site, initialKey, lifetime) {
       : null;
     const reportBtn = site.user && selected.source === 'community' && reportModel
       ? button('Report', 'ban', () => reportModel(selected.model), 'bad') : null;
-    state.replaceChildren(info, trust, social, text(num(context) + ' context'),
+    state.replaceChildren(info, trust, quotaTag, social, text(num(context) + ' context'),
       link('API docs', '/docs?model=' + encodeURIComponent(model.value), '', 'next'), reportBtn);
     if (selected.profile === 'qwen') state.append(text('Qwen uses fixed sampling settings.'));
     if (selected.model === 'demo/laptop' && site.preview) state.append(text('Demo: random sentences, not an AI model.'));
@@ -296,6 +300,11 @@ export async function playground(ui, site, initialKey, lifetime) {
       showModels(result.data.map(m => ({
         model: m.id, context: m.context_length, source: m.trust_tier || m.owned_by,
         publisher: m.publisher, verifiedPublisher: m.verified_publisher,
+        quota: m.quota ? {
+          name: m.quota.name, visibility: m.quota.visibility,
+          dailyTokens: m.quota.daily_tokens, requestsPerMinute: m.quota.requests_per_minute,
+          concurrency: m.quota.concurrency, context: m.quota.context,
+        } : null,
       })), model.value || preferred);
       if (!result.data.length) state.replaceChildren(text('Key valid, but no models are available.'));
     } catch (error) {

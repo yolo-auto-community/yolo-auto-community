@@ -45,37 +45,64 @@ export async function fleet(ui, site) {
     };
     const profile = select(Object.entries(profiles), endpoint?.profile);
     const context = Object.assign(input('number', '', endpoint?.context ?? 8192), { min: 128, max: 16777216 });
-    const visibility = select([['private', 'Private'], ['public', 'Public']], endpoint?.visibility);
     const enabled = toggle('Enabled', endpoint?.enabled ?? true);
+
+    const quotaName = Object.assign(input('text', 'Default', 'Default'), { maxLength: 60 });
+    const visibility = select([['private', 'Private'], ['public', 'Public']], endpoint?.visibility ?? 'private');
+    const dailyTokens = Object.assign(input('number', '', 100000), { min: 0, max: 1000000000000 });
+    const rpm = Object.assign(input('number', '', 20), { min: 1, max: 1000000 });
+    const conc = Object.assign(input('number', '', 2), { min: 1, max: 10000 });
     const audience = text();
     function describeAccess() {
       audience.textContent = visibility.value === 'private'
-        ? 'Strictly private: only you and explicitly invited accounts. Site administrators cannot access private endpoints.'
-        : 'Listed in the public directory with your publisher identity. Open to signed-in accounts that accept community consent.';
+        ? 'Strictly private: only you and accounts you grant access to this quota profile. Site administrators cannot access private endpoints.'
+        : 'Public quota profile: listed in the directory and open to signed-in accounts within these limits. You can add more private or public profiles anytime in Quotas & Access.';
     }
     visibility.onchange = describeAccess;
     describeAccess();
-    const advanced = el('details', 'model-options', el('summary', '', 'Advanced settings'),
-      stack(fields(field('Profile', profile), field('Context tokens', context)),
+
+    const quotaBlock = !endpoint && el('div', 'stack',
+      el('strong', '', 'Initial quota profile (you can add more profiles after creation)'),
+      fields(field('Profile name', quotaName), field('Visibility', visibility)),
+      audience,
+      fields(field('Daily tokens / user', dailyTokens), field('Requests / min', rpm), field('Concurrent requests', conc)));
+
+    const advanced = el('details', 'model-options', el('summary', '', 'Model format & context'),
+      stack(fields(field('API format', profile), field('Max context tokens', context)),
         field('Pinned model revision (optional 40-char hex SHA)', revision), enabled));
     advanced.open = !!endpoint;
     context.oninvalid = () => { advanced.open = true; };
     const action = endpoint ? submit('Save changes') : button('Create endpoint', 'nav-arrow-right', null, 'primary continue');
     return form(async () => {
-      const data = { profile: profile.value, context: context.valueAsNumber, visibility: visibility.value,
-        enabled: enabled.firstChild.checked };
-      if (endpoint) return save(endpointPath(endpoint), data, 'Endpoint saved.');
-      const payload = { ...data, model: model.value.trim(), upstream: upstream.value.trim() };
+      if (endpoint) {
+        return save(endpointPath(endpoint), {
+          profile: profile.value, context: context.valueAsNumber, enabled: enabled.firstChild.checked,
+        }, 'Endpoint saved.');
+      }
+      const payload = {
+        model: model.value.trim(),
+        upstream: upstream.value.trim(),
+        profile: profile.value,
+        context: context.valueAsNumber,
+        visibility: visibility.value,
+        enabled: enabled.firstChild.checked,
+        quotaName: quotaName.value.trim() || 'Default',
+        dailyTokens: dailyTokens.valueAsNumber,
+        requestsPerMinute: rpm.valueAsNumber,
+        concurrency: conc.valueAsNumber,
+      };
       if (revision.value.trim()) payload.revision = revision.value.trim();
       const result = await api(endpointsPath, payload);
       clearFilters();
-      location.hash = data.enabled ? setupPath(result.endpoint) : '#fleet';
-      if (!data.enabled) await render();
+      location.hash = payload.enabled ? setupPath(result.endpoint) : '#fleet';
+      if (!payload.enabled) await render();
     }, action,
     field('Model on your server', upstream),
     field('API model ID', model),
     !endpoint && text('Model IDs are permanent and permanently retired on deletion to prevent impersonation.'),
-    el('div', 'visibility-field', field('Visibility', visibility), audience), advanced);
+    quotaBlock,
+    endpoint && text('Manage public/private visibility, additional quota profiles, and per-user grants in Quotas & Access.'),
+    advanced);
   }
 
   function setupView(step, title, content, back) {
@@ -117,37 +144,7 @@ export async function fleet(ui, site) {
   }
 
   function access(endpoint) {
-    const path = `${endpointPath(endpoint)}/access`;
-    const account = Object.assign(input('text', '@handle or account ID'), { autocomplete: 'off' });
-    const list = stack(text('Loading accounts...'));
-    let revision = 0;
-    async function load() {
-      const request = ++revision;
-      try {
-        const { members } = await api(path);
-        if (request !== revision) return;
-        list.replaceChildren(table(['Direct access', ''], members.map(member => {
-          const display = member.handle || member.email;
-          const remove = button('Remove', 'x', async () => {
-            await api(`${path}/${id(member.id)}`, undefined, 'DELETE');
-            await load();
-          }, 'bad');
-          remove.setAttribute('aria-label', `Remove ${display}`);
-          return [stack(display, code(member.id)), remove];
-        }), 'No direct grants.', 'fleet-members'));
-      } catch (error) {
-        if (request === revision) list.replaceChildren(note(error.message, 'error'), button('Retry', 'refresh', load));
-      }
-    }
-    modal('Manage access', stack(code(endpoint.model), text(endpoint.visibility === 'public'
-      ? 'This model is public. Removing a grant will not block access until the model is private.'
-      : 'Only you and accounts listed here can discover or call this private model. Grants allow inference, never management. Share by public @handle or account ID (raw email lookup is disabled).'),
-    form(async () => {
-      await api(path, { account: account.value.trim() });
-      account.value = '';
-      await load();
-    }, submit('Grant access'), field('Public @handle or account ID', account)), list));
-    return load();
+    return ui.manageQuotas(endpointPath(endpoint), endpoint.model, endpoint.context, true);
   }
 
   function terminal(label, value) {
@@ -308,14 +305,19 @@ export async function fleet(ui, site) {
     const settings = tool(`Edit ${endpoint.model}`, 'edit', () => modal('Edit endpoint', endpointForm(endpoint)));
     const next = endpoint.enabled && !endpoint.suspended && (!online ? link(draining ? 'Manage' : 'Connect', setupPath(endpoint), 'button', 'next')
       : link('API key', setupPath(endpoint), 'button', 'key'));
+    const quotaCount = (endpoint.quotas || []).length;
+    const quotaLabel = quotaCount === 1 ? '1 quota profile' : `${quotaCount} quota profiles`;
     node.append(split(row(open, tag(status, status === 'Online' ? 'ok' : status === 'Suspended' ? 'bad' : draining ? 'fleet-drain' : ''),
-      tag(endpoint.visibility === 'public' ? 'Public' : 'Private', 'fleet-visibility')),
+      tag(endpoint.visibility === 'public' ? 'Public' : 'Private', 'fleet-visibility'),
+      quotaCount > 0 && tag(quotaLabel)),
     row(group.length > 0 && text(online + ' / ' + group.length + ' ready'), endpoint.enabled && !endpoint.suspended && online > 0 && tryModel(endpoint), next, settings)), panel);
     if (endpoint.suspended) panel.append(note('Suspended by site moderation: ' + (endpoint.suspendedReason || 'Policy violation.'), 'error'));
+    const quotaSummary = (endpoint.quotas || []).map(q => `${q.name} (${q.visibility}: ${num(q.dailyTokens)}/day)`).join(' · ');
     const meta = el('div', 'endpoint-meta', code(endpoint.upstream),
       endpoint.revision && code('rev:' + endpoint.revision.slice(0, 12)),
-      text(profiles[endpoint.profile] + ' / ' + num(endpoint.context) + ' tokens'));
-    panel.append(split(meta, row(copy(name, 'Copy model ID'), button('Access', 'nav-users', () => access(endpoint)), remove)));
+      text(profiles[endpoint.profile] + ' / ' + num(endpoint.context) + ' tokens'),
+      quotaSummary && text(quotaSummary));
+    panel.append(split(meta, row(copy(name, 'Copy model ID'), button('Quotas & Access', 'nav-users', () => access(endpoint)), remove)));
     if (group.length) panel.append(workerTable(endpoint, group));
     panel.append(row(button('Pair worker', 'plus', () => pair(endpoint)),
       group.length > 1 && group.some(w => !w.draining) && drainAll(endpoint, true),

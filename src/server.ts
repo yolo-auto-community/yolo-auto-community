@@ -136,7 +136,9 @@ if (import.meta.main) {
   process.umask(0o077);
   const preview = process.argv.includes('--local-admin');
   const port = Number(process.env.PORT || 8080);
+  const host = preview ? '127.0.0.1' : (process.env.HOST?.trim() || '127.0.0.1');
   if (preview && (process.env.TRUST_PROXY === 'true' || process.env.NODE_ENV === 'production'
+    || (process.env.HOST && process.env.HOST.trim() !== '127.0.0.1')
     || (process.env.PUBLIC_URL && process.env.PUBLIC_URL !== 'http://127.0.0.1:' + port))) {
     throw new Error('Local operator mode requires an unproxied loopback preview.');
   }
@@ -154,7 +156,7 @@ if (import.meta.main) {
   };
   prune();
   const timer = setInterval(prune, 86_400_000).unref();
-  server.listen(port, '127.0.0.1', () => console.log('Listening for ' + ctx.origin + (preview ? '/local' : '')));
+  server.listen(port, host, () => console.log('Listening for ' + ctx.origin + (preview ? '/local' : '') + ' on ' + host + ':' + port));
   function shutdown() {
     clearInterval(timer);
     closeRelay(server);

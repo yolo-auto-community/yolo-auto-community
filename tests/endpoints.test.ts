@@ -128,9 +128,9 @@ test('local preview works for operator while admins cannot hijack member endpoin
   assert.equal((await call(admin, '/api/admin/providers', 'PUT', { ...provider, url: 'https://different.test' })).status, 409);
   const limits = { id: 'free', context: 4096, requestsPerMinute: 100, concurrency: 8, dailyTokens: 500 };
   assert.equal((await call(tenant, '/api/admin/limits', 'PUT', limits)).status, 403);
-  assert.equal((await call(admin, '/api/admin/limits', 'PUT', limits)).status, 200);
-  const { plan } = await (await call(tenant, '/api/app/me')).json();
-  assert.equal(plan.dailyTokens, 500);
+  // Global site-wide quota plans are removed; quotas belong to each model provider.
+  assert.equal((await call(admin, '/api/admin/limits', 'PUT', limits)).status, 404);
+  assert.equal((await call(admin, '/api/admin/users/' + user.id, 'PATCH', { plan: 'pro' })).status, 400);
   assert.equal((await call(tenant, '/api/admin/identity', 'PATCH', { signups: false })).status, 403);
   assert.equal((await call(admin, '/api/admin/users', 'POST', { email: 'member@accounts.invalid' })).status, 400);
 
@@ -212,4 +212,119 @@ test('vault ciphertext binds to the owner and service, survives restart, and can
   const lost = createContext({ DB_PATH: file });
   t.after(() => { lost.db.close(); rmSync(dir, { recursive: true, force: true }); });
   assert.throws(() => seal(lost, 'first:oauth', 'new'), /Restore the matching vault key/);
+});
+
+test('providers define 1 or more public/private quota profiles, grant tiers, and enforce owner isolation', async t => {
+  const { call, signup } = fixture(t, true);
+  const provider = await signup('gpuhost');
+  const friend = await signup('friend');
+  const stranger = await signup('stranger');
+  const login = await call('', '/local');
+  const admin = login.headers.getSetCookie()[0].split(';')[0];
+
+  // Accept global community consent for friend and stranger so key/discovery/inference checks focus on quota profiles.
+  assert.equal((await call(friend, '/api/app/consent', 'POST', { accepted: true })).status, 200);
+  assert.equal((await call(stranger, '/api/app/consent', 'POST', { accepted: true })).status, 200);
+
+  // Provider creates a private endpoint with an initial custom quota profile ("Friends").
+  const created = await call(provider, base, 'POST', {
+    ...spec, model: 'host/tiered', visibility: 'private',
+    quotaName: 'Friends', dailyTokens: 500, requestsPerMinute: 5, concurrency: 2, quotaContext: 4096,
+  });
+  assert.equal(created.status, 201);
+  const { endpoint } = await created.json();
+  assert.equal(endpoint.visibility, 'private');
+  assert.equal(endpoint.quotas.length, 1);
+  assert.equal(endpoint.quotas[0].name, 'Friends');
+  const friendsQuota = endpoint.quotas[0];
+
+  // Cannot delete the last remaining quota profile.
+  assert.equal((await call(provider, `${base}/${endpoint.id}/quotas/${friendsQuota.id}`, 'DELETE')).status, 409);
+
+  // Neither stranger nor site admin can inspect or mutate provider's quota profiles.
+  assert.equal((await call(stranger, `${base}/${endpoint.id}/quotas`)).status, 404);
+  assert.equal((await call(admin, `${base}/${endpoint.id}/quotas`)).status, 404);
+  assert.equal((await call(admin, `${base}/${endpoint.id}/quotas`, 'POST', {
+    name: 'Hijack', visibility: 'public', dailyTokens: 999, requestsPerMinute: 10, concurrency: 1, context: 2048,
+  })).status, 404);
+
+  // Provider adds a second PUBLIC quota profile and a third PRIVATE VIP quota profile.
+  const pubResp = await call(provider, `${base}/${endpoint.id}/quotas`, 'POST', {
+    name: 'Public', visibility: 'public', dailyTokens: 100, requestsPerMinute: 2, concurrency: 1, context: 2048,
+  });
+  assert.equal(pubResp.status, 201);
+  const { quota: pubQuota } = await pubResp.json();
+
+  const vipResp = await call(provider, `${base}/${endpoint.id}/quotas`, 'POST', {
+    name: 'VIP', visibility: 'private', dailyTokens: 5000, requestsPerMinute: 30, concurrency: 4, context: 8192,
+  });
+  assert.equal(vipResp.status, 201);
+  const { quota: vipQuota } = await vipResp.json();
+
+  // Grant @friend the "Friends" profile; @stranger has no grant (falls back to "Public").
+  assert.equal((await call(provider, `${base}/${endpoint.id}/access`, 'POST', {
+    account: '@friend', quotaId: friendsQuota.id,
+  })).status, 200);
+
+  const strangerKey = (await (await call(stranger, '/api/app/keys', 'POST', { name: 's', trustScope: 'all' })).json()).secret;
+  const friendKey = (await (await call(friend, '/api/app/keys', 'POST', { name: 'f', trustScope: 'all' })).json()).secret;
+  const ownerKey = (await (await call(provider, '/api/app/keys', 'POST', { name: 'o', endpointId: endpoint.id })).json()).secret;
+
+  const listModels = async (secret: string) => (await (await call('', '/v1/models', 'GET', undefined, {
+    authorization: 'Bearer ' + secret,
+  })).json()).data;
+
+  const [strangerModel] = await listModels(strangerKey);
+  assert.equal(strangerModel.id, 'host/tiered');
+  assert.equal(strangerModel.quota.name, 'Public');
+  assert.equal(strangerModel.quota.daily_tokens, 100);
+  assert.equal(strangerModel.context_length, 2048);
+
+  const [friendModel] = await listModels(friendKey);
+  assert.equal(friendModel.quota.name, 'Friends');
+  assert.equal(friendModel.quota.daily_tokens, 500);
+  assert.equal(friendModel.context_length, 4096);
+
+  const [ownerModel] = await listModels(ownerKey);
+  assert.equal(ownerModel.quota.name, 'Owner');
+  assert.equal(ownerModel.quota.daily_tokens, null);
+  assert.equal(ownerModel.context_length, 8192);
+
+  // Re-granting @friend to VIP cleanly moves their tier without creating duplicates.
+  assert.equal((await call(provider, `${base}/${endpoint.id}/access`, 'POST', {
+    account: '@friend', quotaId: vipQuota.id,
+  })).status, 200);
+  const { grants } = await (await call(provider, `${base}/${endpoint.id}/quotas`)).json();
+  assert.equal(grants.length, 1);
+  assert.equal(grants[0].quotaName, 'VIP');
+  const [friendVip] = await listModels(friendKey);
+  assert.equal(friendVip.quota.name, 'VIP');
+  assert.equal(friendVip.quota.daily_tokens, 5000);
+  assert.equal(friendVip.context_length, 8192);
+
+  // Deleting the Public quota profile automatically switches the endpoint back to strictly private!
+  assert.equal((await call(provider, `${base}/${endpoint.id}/quotas/${pubQuota.id}`, 'DELETE')).status, 200);
+  assert.deepEqual(await listModels(strangerKey), []);
+  assert.equal((await listModels(friendKey)).length, 1);
+  // Admin moderation does not expose private un-reported endpoints.
+  const mod = await (await call(admin, '/api/admin/moderation/endpoints')).json();
+  assert.deepEqual(mod.endpoints, []);
+
+  // Operator models also support multiple private/public quota profiles and per-account grants.
+  assert.equal((await call(admin, '/api/admin/models', 'PUT', {
+    id: 'op/private-tier', provider: 'local', upstream: 'engine', profile: 'openai',
+    context: 16384, enabled: true, visibility: 'private', quotaName: 'Beta',
+    dailyTokens: 2000, requestsPerMinute: 15, concurrency: 3, quotaContext: 8192,
+  })).status, 200);
+  const opQuotasRes = await (await call(admin, '/api/admin/models/' + encodeURIComponent('op/private-tier') + '/quotas')).json();
+  assert.equal(opQuotasRes.quotas.length, 1);
+  assert.equal(opQuotasRes.quotas[0].visibility, 'private');
+  assert.deepEqual(await listModels(strangerKey), []);
+  assert.equal((await call(admin, '/api/admin/models/' + encodeURIComponent('op/private-tier') + '/access', 'POST', {
+    account: '@stranger', quotaId: opQuotasRes.quotas[0].id,
+  })).status, 200);
+  const [strangerOp] = await listModels(strangerKey);
+  assert.equal(strangerOp.id, 'op/private-tier');
+  assert.equal(strangerOp.quota.name, 'Beta');
+  assert.equal(strangerOp.context_length, 8192);
 });

@@ -1,4 +1,5 @@
 import { disconnectOwnerAgents } from './agents.ts';
+import { userModelQuotas } from './api.ts';
 import { recordAudit } from './audit.ts';
 import { invalidateSessions, issueInviteCode, issueRegistrationInvite, requireReauth } from './auth.ts';
 import { deleteUserCommunityData, disconnectUserStreams } from './community.ts';
@@ -7,6 +8,7 @@ import { assertNotReadOnly, getEmergencyControls, saveGlobalLimits, setEmergency
 import { accessible, catalog, hasPublisherConsent, ownerDisplay } from './endpoints.ts';
 import { HttpError, json, readJson } from './http.ts';
 import { models, setModel } from './models.ts';
+import { deleteTargetQuotas, handleQuotaRoutes } from './quotas.ts';
 import { disconnectAllCommunity, disconnectOwner } from './relay.ts';
 import type { Context, TrustScope, User } from './types.ts';
 import type { Accounting } from './usage.ts';
@@ -40,7 +42,7 @@ export async function consoleRoute(
   }
 
   if (path === '/api/app/me' && method === 'GET') {
-    return json({ user, plan: ctx.plans.find(p => p.id === user.plan), models: catalog(ctx, user).map(m => m.model) });
+    return json({ user, models: catalog(ctx, user).map(m => m.model) });
   }
 
   if (path === '/api/app/consent' && method === 'GET') {
@@ -129,6 +131,10 @@ export async function consoleRoute(
       deleteUserCommunityData(db, user.id);
       db.prepare('UPDATE model_registry SET retired_at=COALESCE(retired_at,?) WHERE owner_id=?').run(now, user.id);
       db.prepare('DELETE FROM workers WHERE endpoint_id IN (SELECT id FROM endpoints WHERE owner_id=?)').run(user.id);
+      db.prepare("DELETE FROM quota_grants WHERE user_id=? OR (owner_kind='endpoint' AND target_id IN (SELECT id FROM endpoints WHERE owner_id=?))")
+        .run(user.id, user.id);
+      db.prepare("DELETE FROM quota_profiles WHERE owner_kind='endpoint' AND target_id IN (SELECT id FROM endpoints WHERE owner_id=?)")
+        .run(user.id);
       db.prepare('DELETE FROM endpoint_access WHERE user_id=? OR endpoint_id IN (SELECT id FROM endpoints WHERE owner_id=?)')
         .run(user.id, user.id);
       db.prepare('DELETE FROM endpoints WHERE owner_id=?').run(user.id);
@@ -191,7 +197,9 @@ export async function consoleRoute(
     audit('API key revoked', key[1]);
     return json({ ok: true });
   }
-  if (path === '/api/app/usage' && method === 'GET') return json(accounting.summary(user.id));
+  if (path === '/api/app/usage' && method === 'GET') {
+    return json({ ...accounting.summary(user.id), quotas: userModelQuotas(ctx, accounting, user) });
+  }
 
   if (!path.startsWith('/api/admin/')) return;
   if (!user.admin) throw new HttpError(403, 'admin_required', 'Administrator access required.');
@@ -247,18 +255,6 @@ export async function consoleRoute(
     }
   }
 
-  if (path === '/api/admin/limits' && method === 'PUT') {
-    const body = await readJson(request);
-    const plan = ctx.plans.find(p => p.id === body.id);
-    const { dailyTokens, requestsPerMinute, concurrency, context } = body;
-    const limit = (n: unknown, min: number): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= min;
-    if (!plan || !limit(dailyTokens, 0) || !limit(requestsPerMinute, 1) || !limit(concurrency, 1)
-      || !limit(context, 128) || Object.keys(body).length !== 5) invalid();
-    db.prepare('INSERT OR REPLACE INTO site_limits VALUES(?,?,?,?,?)').run(plan.id, dailyTokens, requestsPerMinute, concurrency, context);
-    Object.assign(plan, { dailyTokens, requestsPerMinute, concurrency, context });
-    audit('Limits changed', plan.id);
-    return json({ plan });
-  }
   if (path === '/api/admin/providers') {
     if (method === 'GET') {
       const web = new Set(db.prepare('SELECT id FROM providers').all().map(r => String(r.id)));
@@ -334,7 +330,9 @@ export async function consoleRoute(
     }
     const target = getUser(ctx, account[1]);
     if (!target) throw new HttpError(404, 'account_not_found', 'Account not found.');
-    if (method === 'GET' && account[2] === 'usage') return json(accounting.summary(target.id));
+    if (method === 'GET' && account[2] === 'usage') {
+      return json({ ...accounting.summary(target.id), quotas: userModelQuotas(ctx, accounting, target) });
+    }
     if (method === 'PATCH' && !account[2]) {
       const body = await readJson(request);
       const fields = Object.keys(body);
@@ -354,22 +352,19 @@ export async function consoleRoute(
         audit(body.verifiedPublisher ? 'Publisher verified' : 'Publisher verification removed', target.id);
         return json({ user: getUser(ctx, target.id) });
       }
-      if (!fields.length || fields.some(k => k !== 'plan' && k !== 'enabled')) invalid();
-      if (body.plan !== undefined && (typeof body.plan !== 'string' || !ctx.plans.some(p => p.id === body.plan))) invalid();
-      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') invalid();
+      if (fields.length !== 1 || typeof body.enabled !== 'boolean') invalid();
       if (target.admin && body.enabled === false) throw new HttpError(403, 'restricted', 'Cannot disable an administrator.');
-      db.prepare('UPDATE users SET plan=COALESCE(?,plan), enabled=COALESCE(?,enabled) WHERE id=?')
-        .run(body.plan ?? null, body.enabled === undefined ? null : +body.enabled, target.id);
+      db.prepare('UPDATE users SET enabled=? WHERE id=?').run(+body.enabled, target.id);
       if (body.enabled === false) {
         invalidateSessions(ctx, target.id);
         disconnectOwner(ctx, target.id);
         disconnectOwnerAgents(ctx, target.id);
         disconnectUserStreams(ctx, target.id);
+        db.prepare('DELETE FROM quota_grants WHERE user_id=?').run(target.id);
         db.prepare('DELETE FROM endpoint_access WHERE user_id=?').run(target.id);
         db.prepare("UPDATE api_keys SET revoked_at=? WHERE user_id=? AND kind='bearer' AND revoked_at IS NULL").run(Date.now(), target.id);
       }
-      if (body.enabled !== undefined) audit(body.enabled ? 'Account enabled' : 'Account disabled', target.id);
-      if (body.plan !== undefined) audit('Plan changed to ' + body.plan, target.id);
+      audit(body.enabled ? 'Account enabled' : 'Account disabled', target.id);
       return json({ user: getUser(ctx, target.id) });
     }
   }
@@ -381,15 +376,31 @@ export async function consoleRoute(
     audit('Model saved', model.id);
     return json({ model });
   }
+  const modelQuotaPath = /^\/api\/admin\/models\/([^/]+)\/(quotas|access)(?:\/([^/]+))?$/.exec(path);
+  if (modelQuotaPath) {
+    let modelId: string;
+    try { modelId = decodeURIComponent(modelQuotaPath[1]); } catch { invalid(); }
+    const targetModel = models(ctx, modelId)[0];
+    if (!targetModel) throw new HttpError(404, 'model_not_found', 'Model not found.');
+    return handleQuotaRoutes(
+      ctx, user, 'operator', targetModel.id, targetModel.id, targetModel.context, null,
+      modelQuotaPath[2] as 'quotas' | 'access', modelQuotaPath[3], request, ip, ownerDisplay,
+    );
+  }
   const modelPath = /^\/api\/admin\/models\/([^/]+)$/.exec(path);
   if (modelPath && method === 'DELETE') {
     let id: string;
     try { id = decodeURIComponent(modelPath[1]); } catch { invalid(); }
-    if (!db.prepare('DELETE FROM models WHERE id=?').run(id).changes) {
-      throw new HttpError(404, 'model_not_found', 'Model not found.');
-    }
-    db.prepare('UPDATE model_registry SET retired_at=? WHERE model=?').run(Date.now(), id);
-    audit('Model deleted (ID retired)', id);
+    let changes = 0;
+    transaction(db, () => {
+      changes = Number(db.prepare('DELETE FROM models WHERE id=?').run(id).changes);
+      if (changes) {
+        deleteTargetQuotas(db, 'operator', id);
+        db.prepare('UPDATE model_registry SET retired_at=? WHERE model=?').run(Date.now(), id);
+        audit('Model deleted (ID retired)', id);
+      }
+    });
+    if (!changes) throw new HttpError(404, 'model_not_found', 'Model not found.');
     return json({ ok: true });
   }
 }

@@ -4,7 +4,7 @@ import { recordAudit } from './audit.ts';
 import { assertNotReadOnly } from './emergency.ts';
 import { accessible, ownerDisplay } from './endpoints.ts';
 import { HttpError, json, readJson } from './http.ts';
-import { models } from './models.ts';
+import { accessibleModels } from './models.ts';
 import type { Context, User } from './types.ts';
 
 export const chatChannels = [
@@ -507,11 +507,11 @@ export async function communityRoute(
           throw new HttpError(400, 'invalid_model_ref', 'Invalid tagged model.');
         }
         const candidate = body.modelRef.trim();
-        // Only allow tagging public community endpoints or enabled operator models (never leak private endpoints!).
+        // Only allow tagging public community endpoints or public operator models (never leak private models!).
         const pubEndpoint = accessible(ctx, user, candidate).find(e => e.visibility === 'public');
-        const opModel = models(ctx, user.plan, candidate)[0];
+        const opModel = accessibleModels(ctx, user, candidate).find(entry => entry.model.visibility === 'public');
         if (!pubEndpoint && !opModel) {
-          throw new HttpError(400, 'invalid_model_ref', 'You can only tag public or operator models in community chat.');
+          throw new HttpError(400, 'invalid_model_ref', 'You can only tag public models in community chat.');
         }
         modelRef = candidate;
       }

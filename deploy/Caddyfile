@@ -5,7 +5,7 @@
 		respond 404
 	}
 	handle {
-		reverse_proxy 127.0.0.1:8080 {
+		reverse_proxy {$UPSTREAM_ADDR:127.0.0.1:8080} {
 			header_up X-Real-IP {remote_host}
 			flush_interval -1
 		}

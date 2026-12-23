@@ -8,12 +8,15 @@ import { issueLoginCode } from '../src/auth.ts';
 import { createContext } from '../src/context.ts';
 import { totpCode } from '../src/mfa.ts';
 import { setModel } from '../src/models.ts';
+import { listQuotaProfiles } from '../src/quotas.ts';
 import { createRouter, errorResponse } from '../src/router.ts';
 import { createHttpServer } from '../src/server.ts';
 import { createUser, issueKey } from '../src/users.ts';
 
-const model = { id: 'public/model', upstream: 'engine', profile: 'openai', provider: 'local',
-  context: 65536, enabled: true, plans: [] };
+const model = {
+  id: 'public/model', upstream: 'engine', profile: 'openai', provider: 'local',
+  context: 65536, enabled: true,
+};
 const chat = { model: model.id, messages: [{ role: 'user', content: 'test prompt' }] };
 const endpoint = '/v1/chat/completions';
 function upstream() {
@@ -37,12 +40,11 @@ function fixture(t: TestContext, db = ':memory:') {
   return { ctx, calls, api };
 }
 
-test('identical work has identical dispatch and actual accounting across accounts, keys and plans', async t => {
+test('identical work has identical dispatch and actual accounting across accounts and keys', async t => {
   const { ctx, calls, api } = fixture(t);
   setModel(ctx, model);
   const first = createUser(ctx, 'one@example.test');
   const second = createUser(ctx, 'two@example.test');
-  ctx.db.prepare("UPDATE users SET plan='pro' WHERE id=?").run(second.id);
   const keys = [first, second].map(u => issueKey(ctx, u.id, 'client').secret);
   for (const key of keys) {
     const response = await api(key, endpoint, { ...chat, max_completion_tokens: 100 });
@@ -70,12 +72,11 @@ test('identical work has identical dispatch and actual accounting across account
 
 test('busy users receive 429 in the current turn, other accounts dispatch independently, slots recover', async t => {
   const { ctx, api } = fixture(t);
-  setModel(ctx, model);
+  setModel(ctx, { ...model, concurrency: 1 });
   const user = createUser(ctx, 'a@example.test');
   const key = issueKey(ctx, user.id, 'a').secret;
   const alternate = issueKey(ctx, user.id, 'a2').secret;
   const other = issueKey(ctx, createUser(ctx, 'b@example.test').id, 'b').secret;
-  ctx.plans.find(p => p.id === 'free')!.concurrency = 1;
   const start = Promise.withResolvers<void>();
   const release = Promise.withResolvers<Response>();
   let dispatched = 0;
@@ -101,12 +102,13 @@ test('busy users receive 429 in the current turn, other accounts dispatch indepe
   assert.equal((await api(alternate, endpoint, chat)).status, 200);
 });
 
-test('daily plan quotas persist across reopening, block all keys, and do not block discovery', async t => {
+test('per-model daily quotas persist across reopening, block all keys on that model, and do not block discovery or other models', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'router-'));
   const file = join(dir, 'usage.sqlite');
   const local = createContext({ DB_PATH: file }, async () => upstream());
   const id = createUser(local, 'quota@example.test').id;
-  setModel(local, model);
+  setModel(local, { ...model, dailyTokens: 23 });
+  setModel(local, { ...model, id: 'public/other', dailyTokens: 100 });
   const a = issueKey(local, id, 'a').secret;
   const b = issueKey(local, id, 'b').secret;
   const res = await createRouter(local)(new Request(local.origin + endpoint, {
@@ -114,36 +116,40 @@ test('daily plan quotas persist across reopening, block all keys, and do not blo
   }), 'localhost');
   assert.equal(res.status, 200);
   local.db.close();
-  const { ctx, calls, api } = fixture(t, file);
+  const { calls, api } = fixture(t, file);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  ctx.plans.find(p => p.id === 'free')!.dailyTokens = 23;
   const denied = await api(b, endpoint, chat);
   assert.equal(denied.status, 429);
   assert.equal((await denied.json()).error.code, 'quota_exceeded');
   assert.ok(Number(denied.headers.get('Retry-After')) > 0);
   assert.equal((await api(a, '/v1/models')).status, 200);
   assert.equal(calls.length, 0);
+  // Quota exhaustion on public/model never blocks a different model.
+  assert.equal((await api(b, endpoint, { ...chat, model: 'public/other' })).status, 200);
+  assert.equal(calls.length, 1);
 });
 
 test('route access is the same for discovery and completion, and unavailable models consume no rate budget', async t => {
   const { ctx, calls, api } = fixture(t);
-  const secret = issueKey(ctx, createUser(ctx, 'reader@example.test').id, 'test').secret;
-  ctx.plans.find(p => p.id === 'free')!.requestsPerMinute = 1;
-  setModel(ctx, { ...model, plans: ['pro'] });
+  const reader = createUser(ctx, 'reader@example.test');
+  const secret = issueKey(ctx, reader.id, 'test').secret;
+  setModel(ctx, { ...model, visibility: 'private', requestsPerMinute: 1, quotaContext: 16384 });
   assert.deepEqual((await (await api(secret, '/v1/models')).json()).data, []);
   assert.equal((await api(secret, endpoint, chat)).status, 404);
-  setModel(ctx, model);
+  const [quota] = listQuotaProfiles(ctx.db, 'operator', model.id);
+  ctx.db.prepare("UPDATE quota_profiles SET visibility='public' WHERE id=?").run(quota.id);
   const result = await (await api(secret, '/v1/models')).json();
-  assert.equal(result.data[0].context_length, Math.min(model.context, ctx.plans.find(p => p.id === 'free')!.context));
+  assert.equal(result.data[0].context_length, 16384);
+  assert.equal(result.data[0].quota.requests_per_minute, 1);
   assert.equal((await api(secret, endpoint, chat)).status, 200);
   assert.equal((await (await api(secret, endpoint, chat)).json()).error.code, 'rate_limit_exceeded');
   assert.equal(calls.length, 1);
 });
 
-test('Playground uses signed-in access, isolates key scopes, and shares the real quota ledger', async t => {
+test('Playground uses signed-in access, isolates key scopes, and shares the real per-model quota ledger', async t => {
   const { ctx, calls, api } = fixture(t);
   const route = createRouter(ctx);
-  setModel(ctx, model);
+  setModel(ctx, { ...model, dailyTokens: 46 });
   const owner = createUser(ctx, 'play@example.test');
   const other = createUser(ctx, 'other@example.test');
   const key = issueKey(ctx, owner.id, 'mine');
@@ -181,7 +187,6 @@ test('Playground uses signed-in access, isolates key scopes, and shares the real
   assert.equal(after.usage.day.key.totalTokens, 23);
   assert.equal(calls[1].headers.has('cookie'), false);
   assert.equal(calls[1].headers.has('x-playground-key-id'), false);
-  ctx.plans.find(p => p.id === owner.plan)!.dailyTokens = 46;
   assert.equal((await browser(play, chat)).status, 429);
   assert.equal((await api(key.secret, endpoint, chat)).status, 429);
   ctx.db.prepare('UPDATE api_keys SET revoked_at=? WHERE id=?').run(Date.now(), key.key.id);
@@ -222,7 +227,7 @@ test('HTTP sessions, MFA-gated operator access, CSRF, anti-impersonation, revoca
   assert.equal((await call(admin, '/api/admin/models', 'PUT', model, 'https://other.test')).status, 403);
   assert.equal((await call(admin, '/api/admin/models', 'PUT', model)).status, 200);
   const path = '/api/admin/users/' + user.id;
-  for (const change of [{ usage_multiplier: 10 }, { delay_ms: 2000 }]) {
+  for (const change of [{ usage_multiplier: 10 }, { delay_ms: 2000 }, { plan: 'pro' }]) {
     assert.equal((await call(admin, path, 'PATCH', change)).status, 400);
     assert.equal((await call(admin, '/api/admin/models', 'PUT', { ...model, ...change })).status, 400);
   }

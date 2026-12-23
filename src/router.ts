@@ -170,7 +170,6 @@ export function createRouter(ctx: Context, preview = false): Router {
           consentedPublishers,
           mfaPending: !!pending,
           mfaSetupRequired,
-          plans: ctx.plans,
           oauth: oauthProviders(ctx),
           signups: signupsEnabled(ctx),
           oauthOnly: oauthOnlySignup(ctx),
@@ -189,7 +188,9 @@ export function createRouter(ctx: Context, preview = false): Router {
       if (!user?.enabled) throw new HttpError(401, 'login_required', 'Sign in to continue.');
       if (path === '/api/app/playground' && request.method === 'POST') return playground(ctx, accounting, request, user);
       if (!get) throttle('changes:', ip);
-      if (!get && /^\/api\/fleet\/endpoints\/[^/]+\/access$/.test(path)) throttle('access_share:', user.id, 15);
+      if (!get && (/^\/api\/fleet\/endpoints\/[^/]+\/access$/.test(path) || /^\/api\/admin\/models\/[^/]+\/access$/.test(path))) {
+        throttle('access_share:', user.id, 15);
+      }
       if (path.startsWith('/api/community/')) {
         if (get) throttle('community_read:', ip, 180);
         else if (path === '/api/community/chat') throttle('chat_post:', user.id, 20);

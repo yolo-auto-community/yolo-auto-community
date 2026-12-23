@@ -9,6 +9,7 @@ import { initDeploy } from './deploy.ts';
 import { initOperatorControls } from './emergency.ts';
 import { initEndpoints } from './endpoints.ts';
 import { initGateway } from './gateway.ts';
+import { initQuotas } from './quotas.ts';
 import { initRelay } from './relay.ts';
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -126,6 +127,7 @@ export function openDatabase(path: string) {
   initOperatorControls(db);
   initAuth(db);
   initEndpoints(db);
+  initQuotas(db);
   initCommunity(db);
   initRelay(db);
   initDeploy(db);

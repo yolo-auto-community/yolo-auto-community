@@ -372,12 +372,18 @@ function directory() {
       }
       const actions = row(link('Try', play, '', 'pg-message-square'),
         site.user && entry.source === 'community' && tool(`Report ${entry.model}`, 'ban', () => reportModel(entry.model), 'bad'));
+      const quotaCell = entry.quota
+        ? (entry.quota.dailyTokens == null
+          ? tag(entry.quota.name, 'ok')
+          : stack(row(el('strong', '', entry.quota.name), tag(entry.quota.visibility === 'public' ? 'Public' : 'Private')),
+            text(`${num(entry.quota.dailyTokens)}/day · ${num(entry.quota.requestsPerMinute)} RPM · ${num(entry.quota.concurrency)} conc`)))
+        : '-';
       return [row(model, copy(model, 'Copy ' + entry.model)), publisher, state,
         communityCell,
-        entry.visibility === 'private' ? 'Shared privately' : 'Public',
+        quotaCell,
         num(entry.context), entry.online ?? 'N/A', actions];
     });
-    results.replaceChildren(table(['Model ID', 'Host / trust tier', 'Status', 'Community', 'Access', 'Context', 'Workers', 'Actions'], rows,
+    results.replaceChildren(table(['Model ID', 'Host / trust tier', 'Status', 'Community', 'Quota profile', 'Context', 'Workers', 'Actions'], rows,
       site.catalog.length ? 'No matching models.' : 'No endpoints published yet.'));
   }
   term.oninput = status.onchange = sortBy.onchange = draw;
@@ -387,7 +393,10 @@ function directory() {
       text('Operator models run on site-operator infrastructure. Community models run on third-party member hardware: the selected host receives your full prompts, system prompts, images, code and tool definitions. Community model names are self-reported by hosts without cryptographic weight attestation. Explicit per-host consent is required before sending data to community hosts.'),
       row(link('Privacy notice', '/privacy'), link('Terms', '/terms'), link('API docs', '/docs', '', 'next'),
         link('API keys', site.user ? '/app#keys' : signIn, '', 'key'))),
-    section('Shared limits', limits(site.plans.find(p => p.id === (site.user?.plan ?? 'free'))))));
+    section('Provider-controlled quotas',
+      text('There are no global account plans. Each model provider creates one or more quota profiles (daily tokens, requests/min, concurrency, context) and chooses whether each profile is public or private with per-account grants.'),
+      row(link('Your usage & quotas', site.user ? '/app#usage' : signIn, '', 'usage'),
+        link('Host a model', site.user ? '/app#fleet' : signIn, '', 'next')))));
 }
 
 function modelList(models) {
@@ -435,9 +444,9 @@ async function docs() {
       text('Send this HTTP header with every request:'), code('Authorization: Bearer <API key>'),
       text('For third-party community models, accept consent in Account or pass header ', code('X-Yolo-Community-Consent: accept'), ' with a community-permitted key.')),
       section(site.user ? 'Your models' : 'Public models', modelList(models)),
-      section('Limits', limits(site.plans.find(p => p.id === (site.user?.plan ?? 'free'))),
-        text('Daily tokens reset at 00:00 UTC. Model context may be smaller. Community worker usage reports are independently bounded by the router.')),
-      section('Errors', text('401: invalid key. 403: consent or trust-scope required. 404: model unavailable. 429: per-account or global rate limit. 503: paused or no worker available.')))),
+      section('Quotas & limits',
+        text('Each model provider defines one or more quota profiles (daily tokens, requests per minute, concurrency, and context) and chooses whether each profile is public or private with per-account access grants. Daily tokens reset per model at 00:00 UTC. Inspect your effective quota per model via GET /v1/models or GET /v1/usage. Community worker usage reports are independently bounded by the router.')),
+      section('Errors', text('401: invalid key. 403: consent or trust-scope required. 404: model unavailable. 429: model quota or site rate limit. 503: paused or no worker available.')))),
     section('Hosting', text('Public models appear in the directory with your publisher identity. Private models are strictly limited to you and invited accounts (not site administrators). Run worker.mjs or agent.mjs locally without uploading SSH or cloud credentials.'),
       row(link('Manage endpoints', '/app#fleet', '', 'next'), link('Local agent & GPU deploy', '/app#deploy', '', 'next'))));
 }
@@ -464,11 +473,141 @@ function privacyPage() {
       text('Private endpoints are accessible only to the owner and explicitly invited accounts; site administrators cannot access or route private endpoints. You can permanently delete your account at any time in Account settings (your credentials, tokens, endpoints, and profile are removed immediately; historical anonymized audit and aggregate usage rows are retained until scheduled pruning).')));
 }
 
-function limits(plan) {
-  return el('dl', '', ...[
-    ['Daily tokens', plan.dailyTokens], ['Requests / min', plan.requestsPerMinute],
-    ['Concurrent requests', plan.concurrency], ['Context tokens', plan.context],
-  ].map(([key, value]) => split(el('dt', '', key), el('dd', '', num(value)))));
+function manageQuotas(basePath, modelName, modelContext, isCommunity) {
+  const quotasPath = `${basePath}/quotas`;
+  const accessPath = `${basePath}/access`;
+  const body = stack(text('Loading quota profiles...'));
+  const fields = (...controls) => el('div', 'fields', ...controls);
+  let loadRev = 0;
+  let editingId = null;
+
+  async function load() {
+    const req = ++loadRev;
+    try {
+      const { quotas, grants } = await api(quotasPath);
+      if (req !== loadRev) return;
+      const profileRows = quotas.map(q => {
+        const actions = row(
+          tool(`Edit ${q.name}`, 'edit', () => { editingId = editingId === q.id ? null : q.id; return load(); }),
+          quotas.length > 1 && tool(`Delete ${q.name}`, 'trash', async () => {
+            await api(`${quotasPath}/${id(q.id)}`, undefined, 'DELETE');
+            if (editingId === q.id) editingId = null;
+            notify(`Deleted quota profile "${q.name}".`);
+            await load();
+          }, 'bad'),
+        );
+        return [
+          el('strong', '', q.name),
+          tag(q.visibility === 'public' ? 'Public' : 'Private', q.visibility === 'public' ? 'ok' : ''),
+          num(q.dailyTokens),
+          num(q.requestsPerMinute),
+          num(q.concurrency),
+          num(q.context),
+          num(q.memberCount || 0),
+          actions,
+        ];
+      });
+
+      let editorNode = null;
+      const editing = quotas.find(q => q.id === editingId);
+      if (editing) {
+        const eName = Object.assign(input('text', 'Profile name', editing.name), { maxLength: 60 });
+        const eVis = select([['private', 'Private'], ['public', 'Public']], editing.visibility);
+        const eDaily = Object.assign(input('number', '', editing.dailyTokens), { min: 0, max: 1000000000000 });
+        const eRpm = Object.assign(input('number', '', editing.requestsPerMinute), { min: 1, max: 1000000 });
+        const eConc = Object.assign(input('number', '', editing.concurrency), { min: 1, max: 10000 });
+        const eCtx = Object.assign(input('number', '', editing.context), { min: 128, max: 16777216 });
+        editorNode = section(`Edit "${editing.name}"`, form(async () => {
+          await api(`${quotasPath}/${id(editing.id)}`, {
+            name: eName.value.trim(),
+            visibility: eVis.value,
+            dailyTokens: eDaily.valueAsNumber,
+            requestsPerMinute: eRpm.valueAsNumber,
+            concurrency: eConc.valueAsNumber,
+            context: eCtx.valueAsNumber,
+          }, 'PATCH');
+          editingId = null;
+          notify('Quota profile updated.');
+          await load();
+        }, row(button('Save profile', 'check', null, 'primary'), button('Cancel', null, () => { editingId = null; return load(); })),
+        fields(field('Name', eName), field('Visibility', eVis)),
+        fields(field('Daily tokens', eDaily), field('Requests / min', eRpm)),
+        fields(field('Concurrency', eConc), field('Context tokens', eCtx))));
+      }
+
+      const nName = Object.assign(input('text', 'e.g. Friends, Public, VIP'), { maxLength: 60 });
+      const nVis = select([['private', 'Private'], ['public', 'Public']], 'private');
+      const nDaily = Object.assign(input('number', '', 100000), { min: 0, max: 1000000000000 });
+      const nRpm = Object.assign(input('number', '', 20), { min: 1, max: 1000000 });
+      const nConc = Object.assign(input('number', '', 2), { min: 1, max: 10000 });
+      const nCtx = Object.assign(input('number', '', modelContext), { min: 128, max: 16777216 });
+      const addDetails = el('details', '', el('summary', '', icon('plus'), ' Add quota profile'),
+        form(async () => {
+          await api(quotasPath, {
+            name: nName.value.trim(),
+            visibility: nVis.value,
+            dailyTokens: nDaily.valueAsNumber,
+            requestsPerMinute: nRpm.valueAsNumber,
+            concurrency: nConc.valueAsNumber,
+            context: nCtx.valueAsNumber,
+          });
+          notify('Quota profile created.');
+          await load();
+        }, button('Create profile', 'plus', null, 'primary'),
+        fields(field('Profile name', nName), field('Visibility', nVis)),
+        fields(field('Daily tokens', nDaily), field('Requests / min', nRpm)),
+        fields(field('Concurrency', nConc), field('Context tokens', nCtx))));
+
+      const accountInput = Object.assign(input('text', '@handle or account ID'), { autocomplete: 'off' });
+      const profileSelect = select(quotas.map(q => [q.id, `${q.name} (${q.visibility}, ${num(q.dailyTokens)}/day)`]));
+      const grantForm = form(async () => {
+        await api(accessPath, { account: accountInput.value.trim(), quotaId: profileSelect.value });
+        accountInput.value = '';
+        notify('Access granted.');
+        await load();
+      }, button('Grant access', 'check', null, 'primary'),
+      fields(field('Public @handle or account ID', accountInput), field('Quota profile', profileSelect)));
+
+      const grantRows = grants.map(member => {
+        const display = member.handle || member.email;
+        const remove = button('Remove', 'x', async () => {
+          await api(`${accessPath}/${id(member.id)}`, undefined, 'DELETE');
+          notify(`Removed access for ${display}.`);
+          await load();
+        }, 'bad');
+        remove.setAttribute('aria-label', `Remove ${display}`);
+        return [
+          stack(display, code(member.id)),
+          row(el('strong', '', member.quotaName), tag(member.quotaVisibility === 'public' ? 'Public' : 'Private')),
+          remove,
+        ];
+      });
+
+      body.replaceChildren(
+        code(modelName),
+        text(isCommunity
+          ? 'Define one or more quota profiles for your model. Any public profile makes the model discoverable to signed-in users within those limits; private profiles require an explicit grant below. As owner, your own calls are not capped by guest quotas.'
+          : 'Define one or more quota profiles for this operator model. Public profiles are open to signed-in accounts within those limits; private profiles require an explicit grant below.'),
+        section('Quota profiles',
+          table(['Profile', 'Access', 'Daily tokens', 'RPM', 'Conc.', 'Context', 'Grants', 'Actions'], profileRows, 'No quota profiles.'),
+          editorNode,
+          addDetails),
+        section('Direct access grants',
+          text('Assign an account to a specific quota profile by public @handle or account ID (raw email lookup is disabled). Assigning a new profile to an existing member updates their tier.'),
+          grantForm,
+          table(['Account', 'Assigned quota profile', ''], grantRows, 'No direct grants.', 'fleet-members')),
+      );
+    } catch (error) {
+      if (req === loadRev) body.replaceChildren(note(error.message, 'error'), button('Retry', 'refresh', load));
+    }
+  }
+
+  modal('Quotas & Access', body, 'wide');
+  const locationAtOpen = location.href;
+  dialog.addEventListener('close', () => {
+    if (location.href === locationAtOpen) render();
+  }, { once: true });
+  return load();
 }
 
 function refresh() {
@@ -523,17 +662,31 @@ function chart(history) {
     split(days[0].date, caption, days.at(-1).date));
 }
 
-function usageView(data, plan) {
-  const { day, week, all } = data;
+function usageView(data) {
+  const { day, week, all, quotas = [] } = data;
   const usage = stack(metrics([['Tokens today', day.totalTokens], ['Requests today', day.requests],
     ['Unmetered today', day.unmetered], ['Active requests', data.active]]));
-  const quota = el('progress');
-  quota.max = Math.max(1, plan.dailyTokens);
-  quota.value = day.totalTokens;
-  quota.setAttribute('aria-label', 'Daily token usage');
-  const allowance = section(`${plan.name} plan`, split('Daily tokens', `${num(day.totalTokens)} / ${num(plan.dailyTokens)}`),
-    quota, text(day.totalTokens >= plan.dailyTokens ? 'Daily limit reached. New requests are blocked.' : `${num(plan.dailyTokens - day.totalTokens)} tokens remaining`),
-    text('Resets at 00:00 UTC'));
+  const quotaItems = quotas.map(item => {
+    const q = item.quota;
+    if (q.dailyTokens == null) {
+      return stack(split(row(code(item.model), tag(q.name, 'ok')), text(`${num(item.usedToday)} tokens today`)),
+        text(`Owner/operator access · ${num(q.context)} context (subject to site DoS & worker limits)`));
+    }
+    const bar = el('progress');
+    bar.max = Math.max(1, q.dailyTokens);
+    bar.value = item.usedToday;
+    bar.setAttribute('aria-label', `Daily token usage for ${item.model}`);
+    const rem = Math.max(0, q.dailyTokens - item.usedToday);
+    return stack(
+      split(row(code(item.model), tag(q.name), tag(q.visibility === 'public' ? 'Public' : 'Private')),
+        text(`${num(item.usedToday)} / ${num(q.dailyTokens)}`)),
+      bar,
+      text(`${item.publisher} · ${rem ? num(rem) + ' left today' : 'Daily limit reached'} · ${num(q.requestsPerMinute)} RPM · ${num(q.concurrency)} conc · ${num(q.context)} ctx`),
+    );
+  });
+  const allowance = section('Model quotas (today, UTC)',
+    ...(quotaItems.length ? quotaItems : [empty('No accessible models with quota profiles yet.')]),
+    text('Daily limits are enforced per model by each provider and reset at 00:00 UTC.'));
   usage.append(el('div', 'columns', chart(data.history), allowance));
   usage.append(section('Token accounting', totals('Period (UTC)', [['Today', day], ['This week', week], ['All time', all]]),
     text('Unmetered requests have no reported usage. Community worker token reports are independently bounded by the router.')),
@@ -546,8 +699,8 @@ function usageView(data, plan) {
 }
 
 async function usagePage() {
-  const [{ plan }, data] = await Promise.all([api('/api/app/me'), api('/api/app/usage')]);
-  return stack(heading('Usage', refresh()), usageView(data, plan));
+  const data = await api('/api/app/usage');
+  return stack(heading('Usage', refresh()), usageView(data));
 }
 
 function openPlayground(key, model, secretValue) {
@@ -635,7 +788,7 @@ async function keyPage() {
 }
 
 async function accountPage() {
-  const [{ user, plan }, consentData, mfaView] = await Promise.all([
+  const [{ user }, consentData, mfaView] = await Promise.all([
     api('/api/app/me'), api('/api/app/consent'), mfaSection(ui, site),
   ]);
   const reauthParam = new URLSearchParams(location.hash.split('?')[1]).get('reauth');
@@ -704,7 +857,9 @@ async function accountPage() {
       split('Role', user.admin ? 'Super admin' : 'Member'),
       split('Publisher badge', user.verifiedPublisher ? tag('Verified publisher', 'ok') : 'Standard'),
       split('Access', user.enabled ? tag('Enabled', 'ok') : tag('Disabled', 'bad'))),
-    section(plan.name + ' limits', limits(plan))),
+    section('Model quotas',
+      text('Quotas are set per model by each provider. Providers can create multiple public or private quota profiles and grant access to specific accounts.'),
+      row(link('View your model quotas & usage', '#usage', '', 'usage'), link('Manage your hosted models', '#fleet', '', 'next')))),
     setPasswordForm(ui, site),
     profileSection,
     mfaView,
@@ -714,7 +869,6 @@ async function accountPage() {
     deleteSection);
 }
 
-const planName = key => site.plans.find(plan => plan.id === key)?.name ?? key;
 const inviteSecret = (user, inviteCode) => secret('Onboarding invite code', inviteCode,
   `For unclaimed invited account ${user.email} only. Single-use, expires in 15 minutes. Once claimed, administrators can never issue login codes for this account.`);
 const userPath = user => `/api/admin/users/${id(user.id)}`;
@@ -746,22 +900,11 @@ function addUser() {
   field('Email', email)));
 }
 
-function editUser(user) {
-  const choose = select(site.plans.map(plan => [plan.id, plan.name]), user.plan);
-  modal('Assign plan', form(async () => {
-    await api(userPath(user), { plan: choose.value }, 'PATCH');
-    dismiss();
-    await render();
-    notify('Assigned plan saved.');
-  }, button('Save plan', 'check', null, 'primary'), text(user.email), field('Assigned plan', choose),
-  text('All access is free. Limits are visible in the account dashboard.')));
-}
-
 function userActions(user) {
   const actions = row(tool(`Usage for ${user.email}`, 'usage', async () => {
     const data = await api(`${userPath(user)}/usage`);
-    if (actions.isConnected) modal(accountName(user), usageView(data, site.plans.find(plan => plan.id === user.plan)), 'wide');
-  }), tool(`Assign plan for ${user.email}`, 'edit', () => editUser(user)));
+    if (actions.isConnected) modal(accountName(user), usageView(data), 'wide');
+  }));
   if (user.enabled) {
     const verifyLabel = user.verifiedPublisher ? 'Remove verified badge' : 'Verify publisher';
     actions.append(tool(`${verifyLabel} for ${accountName(user)}`, 'check', () => {
@@ -813,7 +956,6 @@ async function usersPage() {
   const rows = users.map(user => [
     stack(row(el('span', '', accountName(user)), user.verifiedPublisher && tag('Verified', 'ok')), code(user.id)),
     row(el('span', '', user.admin ? 'Super admin' : 'Member'), user.mfaEnabled ? tag('MFA', 'ok') : tag('No MFA')),
-    planName(user.plan),
     user.enabled ? tag('Enabled', 'ok') : tag('Disabled', 'bad'),
     userActions(user),
   ]);
@@ -821,7 +963,7 @@ async function usersPage() {
     metrics([['Accounts', stats.users], ['Active requests', stats.active], ['Open reports', stats.openReports], ['Errors today', stats.errors]]),
     totals('Period (UTC)', [['Today', stats.day]]), split(find, row(
       text(total ? `${offset + 1} to ${offset + users.length} of ${num(total)}` : '0 accounts'), prev, next)),
-    table(['Account', 'Role & MFA', 'Effective plan', 'Access', 'Actions'], rows, 'No matching accounts.'));
+    table(['Account', 'Role & MFA', 'Access', 'Actions'], rows, 'No matching accounts.'));
 }
 
 async function moderationPage() {
@@ -908,26 +1050,41 @@ function editModel({ providers, models }, model) {
   const provider = select(providers.map(p => [p, p]), model?.provider);
   provider.required = true;
   const profile = select([['openai', 'OpenAI'], ['qwen', 'Qwen'], ['deepseek', 'DeepSeek']], model?.profile);
-  const context = input('number', '', model?.context);
-  context.min = 1;
+  const context = Object.assign(input('number', '', model?.context ?? 32768), { min: 128, max: 16777216 });
   const enabled = toggle('Enabled', model?.enabled ?? true);
-  const plans = site.plans.map(plan => toggle(plan.name, !!model?.plans.includes(plan.id)));
-  const access = el('fieldset', '', el('legend', '', 'Restrict to plans'), row(...plans), text('No selection allows all plans.'));
+
+  const quotaName = Object.assign(input('text', 'Default', 'Default'), { maxLength: 60 });
+  const visibility = select([['public', 'Public'], ['private', 'Private']], model?.visibility ?? 'public');
+  const dailyTokens = Object.assign(input('number', '', 100000), { min: 0, max: 1000000000000 });
+  const rpm = Object.assign(input('number', '', 20), { min: 1, max: 1000000 });
+  const conc = Object.assign(input('number', '', 2), { min: 1, max: 10000 });
+  const quotaBlock = !model && el('div', 'stack',
+    el('strong', '', 'Initial quota profile (add more profiles anytime in Quotas & Access)'),
+    el('div', 'fields', field('Profile name', quotaName), field('Visibility', visibility)),
+    el('div', 'fields', field('Daily tokens / user', dailyTokens), field('Requests / min', rpm), field('Concurrent requests', conc)));
+
   modal(model ? 'Edit model' : 'Add model', form(async () => {
     const data = {
       id: name.value.trim(), provider: provider.value, upstream: upstream.value.trim(), profile: profile.value,
       context: Number(context.value), enabled: enabled.firstChild.checked,
-      plans: site.plans.filter((_, i) => plans[i].firstChild.checked).map(plan => plan.id),
     };
-    if (!model && models.some(existing => existing.id === data.id)) {
-      throw new Error('This ID is already in use. Edit the existing model or choose another ID.');
+    if (!model) {
+      if (models.some(existing => existing.id === data.id)) {
+        throw new Error('This ID is already in use. Edit the existing model or choose another ID.');
+      }
+      data.quotaName = quotaName.value.trim() || 'Default';
+      data.visibility = visibility.value;
+      data.dailyTokens = dailyTokens.valueAsNumber;
+      data.requestsPerMinute = rpm.valueAsNumber;
+      data.concurrency = conc.valueAsNumber;
     }
     await api('/api/admin/models', data, 'PUT');
     dismiss();
     await render();
     notify('Model saved.');
   }, button('Save model', 'check', null, 'primary'), field('Public model ID', name), field('Upstream model', upstream),
-  el('div', 'fields', field('Provider', provider), field('Profile', profile)), field('Context tokens', context), access, enabled));
+  el('div', 'fields', field('Provider', provider), field('API format', profile)), field('Max context tokens', context),
+  quotaBlock, model && text('Manage public/private visibility, quota profiles, and direct user grants via Quotas & Access.'), enabled));
 }
 
 function providerEditor(provider) {
@@ -956,24 +1113,6 @@ async function policies() {
       tool('Remove ' + provider.id, 'trash', () => confirmAction('Remove provider?', provider.id, 'Remove', 'trash',
         () => withReauth(() => api('/api/admin/providers/' + id(provider.id), undefined, 'DELETE'))), 'bad'))
       : provider.id === 'local' ? link('Router', '#router') : 'Environment']);
-
-  const rows = site.plans.map(plan => [plan.name, num(plan.dailyTokens), num(plan.concurrency), num(plan.requestsPerMinute),
-    num(plan.context), tool('Edit limits for ' + plan.name, 'edit', () => {
-      const daily = input('number', '', plan.dailyTokens);
-      const rpm = input('number', '', plan.requestsPerMinute);
-      const slots = input('number', '', plan.concurrency);
-      const context = input('number', '', plan.context);
-      daily.min = 0;
-      rpm.min = slots.min = 1;
-      context.min = 128;
-      modal(plan.name + ' limits', form(async () => {
-        await api('/api/admin/limits', { id: plan.id, dailyTokens: daily.valueAsNumber, concurrency: slots.valueAsNumber,
-          requestsPerMinute: rpm.valueAsNumber, context: context.valueAsNumber }, 'PUT');
-        dismiss();
-        await render();
-      }, button('Save limits', 'check', null, 'primary'), field('Daily tokens', daily), field('Concurrent requests', slots),
-      field('Requests per minute', rpm), field('Context tokens', context), note('Applies immediately to every account in this group.')));
-    })]);
 
   const gConc = Object.assign(input('number', '', gl.concurrency), { min: 1, max: 100000 });
   const gRpm = Object.assign(input('number', '', gl.requestsPerMinute), { min: 1, max: 1000000 });
@@ -1015,8 +1154,7 @@ async function policies() {
     stats.vault?.adjacentWarning && note('Vault key warning: the database encryption key is currently stored next to SQLite. In production, provide VAULT_MASTER_KEY via systemd LoadCredential or set VAULT_KEY_FILE outside the database directory.'),
     section('Emergency shutdown controls', emergencyForm),
     section('Global DoS & signup abuse limits', globalForm),
-    section('Trusted upstreams', table(['ID', 'API base URL', 'Authentication', 'Actions'], providerRows)),
-    section('Free usage limits', table(['Group', 'Daily tokens', 'Concurrency', 'Requests / min', 'Context', 'Actions'], rows)));
+    section('Trusted upstreams', table(['ID', 'API base URL', 'Authentication', 'Actions'], providerRows)));
 }
 
 async function modelPage() {
@@ -1025,6 +1163,7 @@ async function modelPage() {
   const add = button('Add model', 'plus', () => editModel(config), 'primary');
   add.disabled = !providers.length;
   const rows = models.map(model => {
+    const quotasBtn = button('Quotas & Access', 'nav-users', () => manageQuotas(`/api/admin/models/${id(model.id)}`, model.id, model.context, false));
     const edit = tool(`Edit ${model.id}`, 'edit', () => editModel(config, model));
     const remove = tool(`Delete ${model.id}`, 'trash', () => confirmAction('Delete model?',
       `Remove ${model.id} from the API? This model ID will be permanently retired.`, 'Delete model', 'trash',
@@ -1034,23 +1173,32 @@ async function modelPage() {
     control.setAttribute('aria-label', `Enable ${model.id}`);
     control.addEventListener('change', () => run(control, async () => {
       try {
-        await api('/api/admin/models', { ...model, enabled: control.checked }, 'PUT');
+        await api('/api/admin/models', {
+          id: model.id, provider: model.provider, upstream: model.upstream,
+          profile: model.profile, context: model.context, enabled: control.checked,
+        }, 'PUT');
       } catch (error) {
         control.checked = model.enabled;
         throw error;
       }
       await render();
     }));
+    const qList = model.quotas || [];
+    const quotaSummary = stack(
+      row(tag(model.visibility === 'public' ? 'Public' : 'Private', model.visibility === 'public' ? 'ok' : ''),
+        tag(`${qList.length} ${qList.length === 1 ? 'profile' : 'profiles'}`)),
+      text(qList.map(q => `${q.name}: ${num(q.dailyTokens)}/day`).join(' · ')),
+    );
     return [code(model.id), stack(model.provider, code(model.upstream)), model.profile, num(model.context),
-      model.plans.length ? model.plans.map(planName).join(', ') : 'All', enabled, row(edit, remove)];
+      quotaSummary, enabled, row(quotasBtn, edit, remove)];
   });
   return stack(heading('Models', refresh(), add), !providers.length && note('Configure a provider on the server to add models.'),
-    table(['Model ID', 'Upstream', 'Profile', 'Context', 'Plans', 'Access', 'Actions'], rows, 'No models configured.'));
+    table(['Model ID', 'Upstream', 'Format', 'Context', 'Quota profiles', 'Status', 'Actions'], rows, 'No models configured.'));
 }
 
 const ui = { el, icon, row, split, stack, text, code, tag, heading, section, empty, link, input, select, field,
   toggle, table, note, notify, api, withReauth, run, button, tool, form, dismiss, modal, confirmAction, copy, secret, endpoint,
-  refresh, render, metrics, num, date, id, dialog, keyForm, reportModel, voteControls, openEndpointDiscussion };
+  refresh, render, metrics, num, date, id, dialog, keyForm, reportModel, voteControls, openEndpointDiscussion, manageQuotas };
 function playgroundPage() {
   const key = nextKey;
   nextKey = undefined;

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { transaction } from './db.ts';
 import { HttpError } from './http.ts';
-import type { GlobalLimits, Plan, Usage } from './types.ts';
+import type { EffectiveQuota, GlobalLimits, Usage } from './types.ts';
 
 const DAY = 86_400_000;
 const MINUTE = 60_000;
@@ -15,12 +15,14 @@ function date(ms: number) {
 
 export class Accounting {
   private db: DatabaseSync;
-  private active = new Map<string, number>();
-  private requests = new Map<string, number>();
+  private activeByModel = new Map<string, number>();
+  private activeByUser = new Map<string, number>();
+  private requestsByModel = new Map<string, number>();
   private globalRequests = 0;
   private minute = 0;
   private inFlight = 0;
-  private usageToday;
+  private usageTodayForModel;
+  private usageTodayMap;
   private sessionSource;
   private upsert;
   private log;
@@ -28,7 +30,8 @@ export class Accounting {
 
   constructor(db: DatabaseSync) {
     this.db = db;
-    this.usageToday = db.prepare('SELECT SUM(total) AS used FROM usage_daily WHERE user_id=? AND day=?');
+    this.usageTodayForModel = db.prepare('SELECT COALESCE(SUM(total),0) AS used FROM usage_daily WHERE user_id=? AND day=? AND model=?');
+    this.usageTodayMap = db.prepare('SELECT model, COALESCE(SUM(total),0) AS used FROM usage_daily WHERE user_id=? AND day=? GROUP BY model');
     this.sessionSource = db.prepare(`INSERT INTO api_keys(id,user_id,kind,name,prefix,digest,created_at)
       VALUES(?,?,'session','Playground','',?,?) ON CONFLICT(id) DO NOTHING`);
     this.upsert = db.prepare(`INSERT INTO usage_daily VALUES(?,?,?,?,1,?,?,?,?,?)
@@ -41,13 +44,14 @@ export class Accounting {
   }
 
   // Admission and release are synchronous on a single Node event loop. No waiting list.
-  admit(userId: string, keyId: string | null, model: string, plan: Plan, globalLimits?: GlobalLimits) {
+  // Quotas are enforced per (user, model) against the provider's effective quota profile.
+  admit(userId: string, keyId: string | null, model: string, quota: EffectiveQuota, globalLimits?: GlobalLimits) {
     const now = Date.now();
     const day = date(now);
     const minute = Math.floor(now / MINUTE);
     if (this.minute !== minute) {
       this.minute = minute;
-      this.requests.clear();
+      this.requestsByModel.clear();
       this.globalRequests = 0;
     }
     if (globalLimits) {
@@ -59,28 +63,35 @@ export class Accounting {
           Math.ceil((MINUTE - now % MINUTE) / 1000));
       }
     }
-    const count = this.requests.get(userId) ?? 0;
-    const active = this.active.get(userId) ?? 0;
-    if (active >= plan.concurrency) {
-      throw new HttpError(429, 'concurrency_exceeded', 'All concurrent request slots are in use.', 1);
+    const bucket = userId + '\0' + model;
+    const count = this.requestsByModel.get(bucket) ?? 0;
+    const active = this.activeByModel.get(bucket) ?? 0;
+    if (quota.concurrency != null && active >= quota.concurrency) {
+      throw new HttpError(429, 'concurrency_exceeded', `All concurrent request slots are in use for ${model} (${quota.name}).`, 1);
     }
-    if (count >= plan.requestsPerMinute) {
-      throw new HttpError(429, 'rate_limit_exceeded', 'Requests per minute limit reached.', Math.ceil((MINUTE - now % MINUTE) / 1000));
+    if (quota.requestsPerMinute != null && count >= quota.requestsPerMinute) {
+      throw new HttpError(429, 'rate_limit_exceeded', `Requests per minute limit reached for ${model} (${quota.name}).`,
+        Math.ceil((MINUTE - now % MINUTE) / 1000));
     }
-    if (Number(this.usageToday.get(userId, day)!.used) >= plan.dailyTokens) {
-      throw new HttpError(429, 'quota_exceeded', 'Daily token limit reached. Resets at 00:00 UTC.', Math.ceil((DAY - now % DAY) / 1000));
+    if (quota.dailyTokens != null && Number(this.usageTodayForModel.get(userId, day, model)!.used) >= quota.dailyTokens) {
+      throw new HttpError(429, 'quota_exceeded', `Daily token limit reached for ${model} (${quota.name}). Resets at 00:00 UTC.`,
+        Math.ceil((DAY - now % DAY) / 1000));
     }
-    this.active.set(userId, active + 1);
+    this.activeByModel.set(bucket, active + 1);
+    this.activeByUser.set(userId, (this.activeByUser.get(userId) ?? 0) + 1);
     this.inFlight++;
-    this.requests.set(userId, count + 1);
+    this.requestsByModel.set(bucket, count + 1);
     this.globalRequests++;
     let settled = false;
     return (usage: Usage | null, status: number) => {
       if (settled) return;
       settled = true;
-      const remaining = this.active.get(userId)! - 1;
-      if (remaining) this.active.set(userId, remaining);
-      else this.active.delete(userId);
+      const remModel = (this.activeByModel.get(bucket) ?? 1) - 1;
+      if (remModel > 0) this.activeByModel.set(bucket, remModel);
+      else this.activeByModel.delete(bucket);
+      const remUser = (this.activeByUser.get(userId) ?? 1) - 1;
+      if (remUser > 0) this.activeByUser.set(userId, remUser);
+      else this.activeByUser.delete(userId);
       this.inFlight--;
       const input = usage?.inputTokens ?? 0;
       const cached = usage?.cacheHitTokens ?? 0;
@@ -93,6 +104,15 @@ export class Accounting {
         this.count.run(status, input, cached, output);
       });
     };
+  }
+
+  usedTodayByModel(userId: string): Map<string, number> {
+    const day = date(Date.now());
+    const map = new Map<string, number>();
+    for (const row of this.usageTodayMap.all(userId, day)) {
+      map.set(String(row.model), Number(row.used));
+    }
+    return map;
   }
 
   summary(userId: string, keyId?: string, scoped = false) {
@@ -110,7 +130,7 @@ export class Accounting {
       return key && keyId ? { ...project, project, key: key.get(userId, start, keyId) } : project;
     }
     return {
-      day: bucket(day), week: bucket(week), all: bucket(''), active: scoped ? undefined : this.active.get(userId) ?? 0,
+      day: bucket(day), week: bucket(week), all: bucket(''), active: scoped ? undefined : this.activeByUser.get(userId) ?? 0,
       byModel: this.db.prepare('SELECT model,' + totals + where + ' GROUP BY model ORDER BY totalTokens DESC').all(...params),
       history: this.db.prepare('SELECT day AS date,' + totals + where + ' AND day>=? GROUP BY day ORDER BY day')
         .all(...params, date(now - 29 * DAY)),
